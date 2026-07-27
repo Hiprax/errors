@@ -1,0 +1,21 @@
+{
+  // Type-checks the `tests/` tree, which `tsconfig.json` deliberately excludes
+  // (`include: ["src"]`). This is the ONLY type gate for tests: `tsconfig.json`
+  // sets `isolatedModules: true`, which puts ts-jest into `transpileModule`
+  // mode, so `npm test` reports no semantic diagnostics at all.
+  //
+  // `rootDir` must be overridden rather than omitted: a string compiler option
+  // cannot be unset by an extending config, and the inherited `./src` would put
+  // every test file outside the root (TS6059).
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "noEmit": true,
+    // Declared explicitly because the test tree relies on ambient globals
+    // (`describe`, `it`, `expect`, `jest`). Everything else the tests use is
+    // imported by name and needs no entry here.
+    "types": ["jest", "node"]
+  },
+  "include": ["src", "tests"],
+  "exclude": ["node_modules", "dist"]
+}

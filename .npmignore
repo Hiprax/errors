@@ -5,7 +5,7 @@ tests/
 !*.d.ts
 
 # Development and build configuration
-tsconfig.json
+tsconfig*.json
 jest.config.js
 eslint.config.*
 .prettierrc

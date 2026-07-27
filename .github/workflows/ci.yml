@@ -50,6 +50,9 @@ jobs:
       - name: Type check
         run: npm run type-check
 
+      - name: Type-level tests
+        run: npm run test:types
+
       - name: Lint
         run: npm run lint
 

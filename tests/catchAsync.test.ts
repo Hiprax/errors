@@ -941,9 +941,12 @@ describe("catchAsync", () => {
     });
 
     it("normalizes arity to 3 for a (req, res) handler whose declared length is 2", () => {
-      const inputFn = ((_req: Request, _res: Response) => {
+      // No `as any` here: the wrapper's declared type now reports arity 3 for a
+      // 2-parameter source, so the type and this runtime assertion agree. The
+      // type-level counterpart lives in `tests/types/catchAsync.test-d.ts`.
+      const inputFn = (_req: Request, _res: Response) => {
         /* no-op */
-      }) as any;
+      };
       // Sanity-check the input arity so the test fails informatively if the
       // TS compiler ever transforms parameters in a way that changes .length.
       expect(inputFn.length).toBe(2);
@@ -972,6 +975,34 @@ describe("catchAsync", () => {
       const handler = catchAsync(inputFn);
       // Per the implementation, only fn.length >= 4 yields a 4-arg wrapper.
       expect(handler.length).toBe(3);
+    });
+
+    it("normalizes a 3-param (err, req, res) error handler to arity 3, so it must not be used as error middleware", () => {
+      // The runtime counterpart of the type-level pin in
+      // tests/types/catchAsync.test-d.ts. The error-handler overload accepts this
+      // shape (a function with fewer parameters is assignable to a signature with
+      // more), but `fn.length` is 3, so the 3-arg wrapper is built and Express
+      // would route it as a REQUEST handler. Declare all four parameters.
+      const spy = jest.fn();
+      const inputFn = (_err: any, _req: Request, _res: Response) => {
+        spy();
+      };
+      expect(inputFn.length).toBe(3);
+      const handler = catchAsync(inputFn);
+      expect(handler.length).toBe(3);
+
+      // Invoked the way Express calls a length-4 error handler, the 4th argument
+      // is dropped by the 3-param wrapper, so the last argument it sees is `res`,
+      // which is not a function: the handler is never called.
+      const result = (handler as unknown as (...a: unknown[]) => unknown)(
+        new Error("boom"),
+        mockReq as Request,
+        mockRes as Response,
+        mockNext
+      );
+      expect(result).toBeUndefined();
+      expect(spy).not.toHaveBeenCalled();
+      expect(mockNext).not.toHaveBeenCalled();
     });
   });
 

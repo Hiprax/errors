@@ -180,14 +180,49 @@ Maps common library/framework errors to `ErrorHandler` instances by `err.name`:
 ### `catchAsync`
 
 ```ts
-catchAsync(fn): wrappedFn
-catchAsync(Class): Class        // as decorator
+// The constraints are deliberately the loosest parameterizations, so any
+// `Request<P, ...>` and any interface extending `Request` is accepted.
+type ReqLike = Request<any, any, any, any, any>;
+type ResLike = Response<any, any>;
+
+// request handler: 0-3 declared parameters in, always 3 out
+catchAsync<Req extends ReqLike = Request, Res extends ResLike = Response, R = unknown>(
+  fn: (req: Req, res: Res, next: NextFunction) => R
+): (req: Req, res: Res, next: NextFunction) => WrappedResult<R>;
+
+// error handler: declare all 4 parameters. Note `Err` comes AFTER `Req`/`Res`,
+// so a single explicit type argument binds to `Req` and is rejected cleanly
+// rather than silently mistyping the remaining parameters.
+catchAsync<Req extends ReqLike = Request, Res extends ResLike = Response, Err = any, R = unknown>(
+  fn: (err: Err, req: Req, res: Res, next: NextFunction) => R
+): (err: Err, req: Req, res: Res, next: NextFunction) => WrappedResult<R>;
+
+// class decorator, and the manual `catchAsync(MyClass)` call site
+catchAsync<T extends new (...args: any[]) => any>(constructor: T): T;
+catchAsync<T extends new (...args: any[]) => any>(value: T, context: ClassDecoratorContext): T;
 ```
 
 Dual-purpose utility:
 
-- **Function wrapper** — wraps a single handler so thrown/rejected errors are forwarded to `next()`. Prevents duplicate `next()` calls. Preserves function arity and name for correct Express routing.
+- **Function wrapper** — wraps a single handler so thrown/rejected errors are forwarded to `next()`. Prevents duplicate `next()` calls. Normalizes function arity to what Express needs and preserves the function's name.
 - **Class decorator** — wraps all prototype methods (including inherited) of an Express controller class.
+
+The wrapper returns a handler that declares **all three** parameters even when the
+handler you pass in declares fewer, because the wrapper reads `next` from the last
+positional argument on every branch. `Request` and `Response` type arguments survive
+the wrapping, so typed route params keep working:
+
+```ts
+import type { Request, Response } from "express";
+
+router.get(
+  "/posts/:id",
+  catchAsync(async (req: Request<{ id: string }>, res: Response) => {
+    const post = await getPost(req.params.id); //         ^? string
+    res.json(post);
+  })
+);
+```
 
 ```ts
 // Function wrapper
@@ -245,12 +280,28 @@ on the decorated subclass without mutating parents).
   same value, so `catchAsync(catchAsync(fn)) === catchAsync(fn)` and re-applying
   the decorator does not double-wrap methods.
 
-- **Manual invocation outside Express returns `undefined`.** Wrapped handlers rely
-  on the last positional argument being Express's `next` callback. If you call a
-  wrapped controller method directly from your own code (e.g. in a unit test or
-  from a script) without supplying a `next`-shaped function, thrown errors are
-  forwarded to a no-op and silently swallowed. For unit tests, either pass a
-  `jest.fn()` as `next` or call the original undecorated function.
+- **Manual invocation requires `next`.** Wrapped handlers rely on the last
+  positional argument being Express's `next` callback. If it is missing or is not
+  a function, the wrapper returns `undefined` and **never calls your handler at
+  all**. Calling a wrapped request handler with two arguments is now a compile
+  error, so the type system catches this; a wrapped *controller method* invoked
+  directly (e.g. `controller.method(req, res)`) can still hit it via the
+  prototype, so in unit tests either pass a `jest.fn()` as `next` or call the
+  original undecorated function.
+
+- **The class decorator does not fix method arity at the type level.** Decorated
+  prototype methods keep the signatures you declared, while at runtime each is
+  replaced by a 3- or 4-parameter wrapper that reads `next` from the last
+  positional argument. So for `async getUser(req, res)`, calling
+  `controller.getUser(req, res, next)` is a compile error even though it is the
+  only call that works, and `controller.getUser(req, res)` compiles while being a
+  no-op that never runs the body. This cannot be fixed without breaking the
+  decorator itself: a class decorator must return a type assignable to the class
+  it decorates under both dialects, and a method type with more parameters is not
+  assignable to one with fewer. If you need call-site type safety, wrap the
+  handlers individually with `catchAsync(fn)` instead of decorating the class.
+  Handing decorated methods straight to Express is unaffected, since Express
+  always supplies `next`.
 
 - **Inheritance is isolated.** Decorating a subclass shadows inherited methods on
   the subclass's own prototype — it does **not** mutate the parent class. Sibling
@@ -259,9 +310,19 @@ on the decorated subclass without mutating parents).
 
 - **Express's arity contract.** Express identifies error-handling middleware by
   function arity: `length === 4` means error handler, `length === 3` means
-  request handler. `catchAsync` preserves the original arity (3 vs 4), so
-  wrapping `(err, req, res, next) => ...` still registers correctly via
-  `app.use(catchAsync(myErrorHandler))`. Do not strip parameters.
+  request handler. `catchAsync` **normalizes** arity rather than preserving it: a
+  source declaring 4 or more parameters yields a 4-parameter wrapper, and
+  everything else yields a 3-parameter wrapper. So
+  `app.use(catchAsync(myErrorHandler))` registers correctly **as long as the
+  handler declares all four parameters**. A three-parameter `(err, req, res)`
+  handler wraps to arity 3 and Express will route it as a request handler; that is
+  equally true without `catchAsync`, so declare all four.
+
+- **Unannotated error handlers need annotations.** `catchAsync((err, req, res, next) => ...)`
+  with no parameter types resolves them to implicit `any`, because TypeScript can
+  draw a contextual signature from only one overload and that is the
+  request-handler form. Express has the same limitation on its own `app.use`.
+  Annotate the parameters and it resolves.
 
 ---
 
@@ -327,6 +388,9 @@ The package re-exports the following types from its entry point so consumers can
 | `ErrorPayload`        | `./errorMiddleware`  | The JSON shape produced by `errorMiddleware` (`{ success: false, message, statusCode, statusText, stack? }`). |
 | `ErrorMiddlewareOptions` | `./errorMiddleware` | Options bag for `createErrorMiddleware` — currently `{ exposeServerErrors?: boolean }`.                  |
 | `ErrorFactory`        | `./httpErrors`       | The signature shared by every `httpErrors.*` factory: `(message?, options?) => ErrorHandler`.            |
+| `AsyncRequestHandler` | `./catchAsync`       | The request-handler shape `catchAsync` accepts: `(req, res, next) => R`, with `Req`/`Res`/`R` parameterizable. |
+| `AsyncErrorRequestHandler` | `./catchAsync`  | The error-handler shape `catchAsync` accepts: `(err, req, res, next) => R`. Type parameters are `<Req, Res, Err, R>`; `Err` is **third**, not first. |
+| `WrappedResult`       | `./catchAsync`       | What a wrapped handler returns: `Promise<Awaited<R> \| undefined>` for async handlers, `R \| undefined` otherwise. |
 
 ```ts
 import {
@@ -358,10 +422,20 @@ async function call(url: string): Promise<unknown | ErrorPayload> {
 ## Testing
 
 ```bash
-npm test
+npm test           # Jest suite covering all modules
+npm run test:types # compile-time assertions over the type signatures in src/
 ```
 
-Runs the Jest test suite covering all modules.
+`npm test` runs the Jest suite. `npm run test:types` type-checks the whole `tests/`
+tree, including `tests/types/*.test-d.ts`, which asserts things no runtime test can
+observe: that a wrapped handler reports the arity it actually has, that `Request`
+type arguments survive wrapping, and that invalid inputs stay rejected. It is a
+separate gate because `tsconfig.json` sets `isolatedModules: true`, which puts
+ts-jest into transpile-only mode, so `npm test` reports no type errors.
+
+These assertions run against `src/`. The **emitted** declarations in `dist/` are
+covered separately by `npm run check-types-pack` (`attw --pack .`), which verifies
+they resolve cleanly in all four module-resolution modes.
 
 ## Contributing
 

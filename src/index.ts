@@ -11,6 +11,11 @@ export { default as errorMiddleware, createErrorMiddleware } from "./errorMiddle
 export type { ErrorPayload, ErrorMiddlewareOptions } from "./errorMiddleware";
 export { default as errorCodes } from "./errorCodes";
 export { catchAsync } from "./catchAsync";
+export type {
+  AsyncRequestHandler,
+  AsyncErrorRequestHandler,
+  WrappedResult,
+} from "./catchAsync";
 export { handleCommonErrors } from "./handleCommonErrors";
 export { httpErrors } from "./httpErrors";
 export type { ErrorFactory } from "./httpErrors";

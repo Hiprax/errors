@@ -8,7 +8,11 @@ function createRes() {
     code?: number;
     sent?: boolean;
     sentText?: string;
-    contentType?: string;
+    // Named `sentContentType`, not `contentType`: Express's `Response` already
+    // declares a `contentType(type: string)` method, so a local `contentType?:
+    // string` intersects to `((type: string) => Response) & string`, which no
+    // value can satisfy.
+    sentContentType?: string;
   } = {
     headersSent: false,
     status(code: number) {
@@ -25,7 +29,7 @@ function createRes() {
       return this as any;
     },
     type(t: string) {
-      this.contentType = t;
+      this.sentContentType = t;
       return this as any;
     },
     send(body: any) {
@@ -270,7 +274,7 @@ describe("errorMiddleware", () => {
     const err = new ErrorHandler("Forbidden", 403);
     expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
     expect((res as any).code).toBe(403);
-    expect((res as any).contentType).toBe("text/plain");
+    expect((res as any).sentContentType).toBe("text/plain");
     expect((res as any).sentText).toBe("Forbidden");
   });
 

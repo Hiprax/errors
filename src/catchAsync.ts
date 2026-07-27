@@ -5,28 +5,80 @@
  * `any` to remain compatible with arbitrary user-defined controllers and
  * middleware shapes.
  */
-import type {
-  NextFunction,
-  RequestHandler,
-  ErrorRequestHandler,
-  Request,
-  Response,
-} from "express";
+import type { NextFunction, Request, Response } from "express";
 
 /**
- * Union type for any Express request or error handler.
- * More specific than the previous implementation.
+ * Loosest parameterizations of Express's `Request` / `Response` that still
+ * reject non-Express values. Every `Request<P, ResBody, ReqBody, ReqQuery,
+ * Locals>` and every user-defined interface extending `Request` satisfies
+ * `ReqLike`, so a caller may annotate `req` however they need without the
+ * wrapper's constraint rejecting it.
+ *
+ * Both arities are valid on the `@types/express` 4.x and 5.x lines: `Request`
+ * declares five generic parameters and `Response` declares two in both.
  */
-type AnyRequestHandler =
-  | RequestHandler
-  | ErrorRequestHandler
-  | ((req: Request, res: Response, next: NextFunction) => Promise<any>)
-  | ((
-      err: any,
-      req: Request,
-      res: Response,
-      next: NextFunction
-    ) => Promise<any>);
+type ReqLike = Request<any, any, any, any, any>;
+type ResLike = Response<any, any>;
+
+/**
+ * The value a `catchAsync`-wrapped handler actually returns.
+ *
+ * The wrapper forwards the handler's own return value on the success path
+ * (`return result`), and returns `undefined` when the handler throws
+ * synchronously, when its promise rejects, or when no `next` was supplied. For
+ * an async handler the `.catch()` produces a *new* promise resolving to either
+ * the handler's value or `undefined`, which is why the promise case widens
+ * inside the `Promise<...>` rather than outside it.
+ *
+ * The `never` case is checked first and is not redundant. TypeScript infers
+ * `never` for a non-async function expression whose body only throws, and
+ * `[never] extends [PromiseLike<any>]` is *true* because `never` is assignable
+ * to everything. Without this clause such a handler would be typed
+ * `Promise<undefined>` while the synchronous throw path returns a plain
+ * `undefined`, so `wrapped(req, res, next).then(...)` would compile and then
+ * fail at runtime. An `async` handler that only throws is unaffected: its
+ * return type is `Promise<never>`, not `never`, and lands on the promise branch.
+ */
+export type WrappedResult<R> = [R] extends [never]
+  ? undefined
+  : [R] extends [PromiseLike<any>]
+    ? Promise<Awaited<R> | undefined>
+    : R | undefined;
+
+/**
+ * Shape of a request handler accepted by {@link catchAsync}.
+ *
+ * A handler declaring fewer than three parameters is still accepted, because a
+ * function with fewer parameters is assignable to a function type with more.
+ * What {@link catchAsync} hands back always declares all three.
+ */
+export type AsyncRequestHandler<
+  Req extends ReqLike = Request,
+  Res extends ResLike = Response,
+  R = unknown,
+> = (req: Req, res: Res, next: NextFunction) => R;
+
+/**
+ * Shape of an error handler accepted by {@link catchAsync}.
+ *
+ * `Req` and `Res` deliberately precede `Err` so that a single explicit type
+ * argument (`catchAsync<SomeRequest>(...)`) binds to `Req` and is rejected
+ * cleanly when it is not a `Request`, instead of silently binding to `Err` and
+ * mistyping the remaining parameters.
+ */
+export type AsyncErrorRequestHandler<
+  Req extends ReqLike = Request,
+  Res extends ResLike = Response,
+  Err = any,
+  R = unknown,
+> = (err: Err, req: Req, res: Res, next: NextFunction) => R;
+
+/**
+ * Internal-only handler shape. The public overloads carry the precise types;
+ * the implementation is variadic because it serves handlers, error handlers,
+ * and arbitrary controller methods through one code path.
+ */
+type InternalHandler = (...args: any[]) => unknown;
 
 /**
  * Symbol marker used to detect functions/classes already wrapped by catchAsync.
@@ -124,7 +176,7 @@ function isClassConstructor(fn: Function): boolean {
  * @param fn The original Express request or error handler.
  * @returns The wrapped handler function.
  */
-function wrapHandler<Fn extends AnyRequestHandler>(fn: Fn): Fn {
+function wrapHandler<Fn extends InternalHandler>(fn: Fn): Fn {
   /* istanbul ignore if -- defensive: every public call site (`catchAsync`,
    * `wrapControllerClass`) checks `isFunction` before calling wrapHandler. */
   if (!isFunction(fn)) {
@@ -134,7 +186,7 @@ function wrapHandler<Fn extends AnyRequestHandler>(fn: Fn): Fn {
   // Idempotence guard: if the input is already a catchAsync-wrapped handler,
   // returning it unchanged avoids producing nested wrappers (which would cost
   // an extra stack frame per call and run two error normalizations on every
-  // throw — see Task 10 in FIX.md).
+  // throw).
   if (isAlreadyWrapped(fn)) {
     return fn;
   }
@@ -301,7 +353,7 @@ function wrapControllerClass<T extends new (...args: any[]) => any>(
     if (key === "constructor") continue;
     const descriptor = Object.getOwnPropertyDescriptor(targetPrototype, key);
     if (!descriptor || !isFunction(descriptor.value)) continue;
-    const originalMethod = descriptor.value as AnyRequestHandler;
+    const originalMethod = descriptor.value as InternalHandler;
     if (isAlreadyWrapped(originalMethod)) continue;
     const wrappedMethod = wrapHandler(originalMethod);
     Object.defineProperty(targetPrototype, key, {
@@ -338,7 +390,7 @@ function wrapControllerClass<T extends new (...args: any[]) => any>(
       );
       if (!descriptor || !isFunction(descriptor.value)) continue;
 
-      const originalMethod = descriptor.value as AnyRequestHandler;
+      const originalMethod = descriptor.value as InternalHandler;
       // Inherited method is already wrapped (e.g., parent was decorated):
       // copy the same reference onto the child without re-wrapping.
       const wrappedMethod = isAlreadyWrapped(originalMethod)
@@ -364,13 +416,109 @@ function wrapControllerClass<T extends new (...args: any[]) => any>(
 /**
  * Function overloads for catchAsync.
  * This allows using catchAsync as a function wrapper or a class decorator.
+ *
+ * ORDER IS LOAD-BEARING. TypeScript takes an unannotated arrow's contextual
+ * signature from the FIRST overload, so the request-handler overload must come
+ * first or `catchAsync(async (req, res) => { ... })` resolves `req` and `res`
+ * to implicit `any` and fails under `noImplicitAny`. Verified by experiment:
+ * with the class overloads first, the same four single-signature overloads
+ * produce TS7006 on both parameters; with the handler overloads first they do
+ * not. A class constructor has no call signature, so it can never match the
+ * handler overloads, which is why moving the class overloads last is safe.
  */
+
+/**
+ * Use as a function wrapper for a single Express request handler.
+ *
+ * Accepts a handler declaring zero to three parameters and returns one that
+ * declares all three. This is deliberate rather than an echo of the argument:
+ * the wrapper is built with three parameters and reads `next` from the last
+ * positional argument on every branch, so a handler wrapped from a two-parameter
+ * source still requires `next` at runtime. Calling the result with two
+ * arguments is a no-op that never invokes the handler, and is now a compile
+ * error.
+ *
+ * `Request` / `Response` type arguments are preserved, so
+ * `catchAsync(async (req: Request<{ id: string }>, res) => ...)` yields a
+ * handler whose `req.params.id` is still typed.
+ *
+ * @example
+ * import { Request, Response } from 'express';
+ * import { catchAsync } from './catchAsync'; // Adjust path
+ *
+ * router.get('/posts/:id', catchAsync(async (req: Request<{ id: string }>, res: Response) => {
+ *   const post = await PostModel.findById(req.params.id);
+ *   if (!post) {
+ *     throw new Error('Post not found');
+ *   }
+ *   res.json(post);
+ * }));
+ *
+ * @param fn The Express request handler to wrap.
+ */
+export function catchAsync<
+  Req extends ReqLike = Request,
+  Res extends ResLike = Response,
+  R = unknown,
+>(
+  fn: AsyncRequestHandler<Req, Res, R>
+): (req: Req, res: Res, next: NextFunction) => WrappedResult<R>;
+
+/**
+ * Use as a function wrapper for a single Express error handler.
+ *
+ * Express identifies error middleware by `Function.length === 4`, and the
+ * wrapper only produces a four-parameter function when the source declares four
+ * or more parameters. Declare all four (`err, req, res, next`) on the handler
+ * you pass in; a three-parameter `(err, req, res)` handler matches this overload
+ * at the type level but wraps to arity three at runtime, which Express routes as
+ * a *request* handler. That input is already broken with plain Express for the
+ * same reason, and `tests/types/catchAsync.test-d.ts` pins the behavior so it
+ * stays a known limitation rather than a silent surprise.
+ *
+ * @example
+ * router.use(catchAsync((err: Error, req: Request, res: Response, next: NextFunction) => {
+ *    res.status(500).send('An error occurred');
+ * }));
+ *
+ * @param fn The Express error handler to wrap.
+ */
+export function catchAsync<
+  Req extends ReqLike = Request,
+  Res extends ResLike = Response,
+  Err = any,
+  R = unknown,
+>(
+  fn: AsyncErrorRequestHandler<Req, Res, Err, R>
+): (
+  err: Err,
+  req: Req,
+  res: Res,
+  next: NextFunction
+) => WrappedResult<R>;
 
 /**
  * Use as a legacy / experimental (TS `experimentalDecorators: true`) class
  * decorator to wrap all own methods on the prototype of an Express controller
  * class. This overload also covers the manual call-site
  * `catchAsync(MyClass)`.
+ *
+ * The class type is echoed unchanged. That is truthful about the *constructor*,
+ * which really is the same object, but note the limitation it implies about the
+ * *methods*.
+ *
+ * KNOWN LIMITATION. Decorated prototype methods keep their originally declared
+ * signatures, while at runtime each is replaced by a 3- or 4-parameter wrapper
+ * that reads `next` from the last positional argument. So for a method declaring
+ * `(req, res)`, calling `controller.method(req, res, next)` is a compile error
+ * even though it is the only call that works, and `controller.method(req, res)`
+ * compiles while being a no-op that never runs the method body. This is the same
+ * defect the function overloads fixed, and it is **not** fixable here: a class
+ * decorator must return a type assignable to the class it decorates under both
+ * decorator dialects, and a method type with more parameters is not assignable
+ * to one with fewer. Wrap individual handlers with `catchAsync(fn)` instead of
+ * decorating the class when call-site type safety matters, or only ever hand the
+ * methods to Express rather than calling them directly.
  *
  * @example
  * import { Request, Response } from 'express';
@@ -427,34 +575,6 @@ export function catchAsync<T extends new (...args: any[]) => any>(
 ): T;
 
 /**
- * Use as a function wrapper for a single Express middleware or error handler.
- * Ensures that rejected promises or thrown errors are passed to `next()`.
- *
- * @example
- * import { Request, Response, NextFunction } from 'express';
- * import { catchAsync } from './catchAsync'; // Adjust path
- *
- * router.get('/posts/:id', catchAsync(async (req: Request, res: Response, next: NextFunction) => {
- *   const post = await PostModel.findById(req.params.id);
- *   if (!post) {
- *     // Standard way to pass errors to next
- *     return next(new Error('Post not found'));
- *   }
- *   // Simulate an async operation that might reject
- *   await Promise.reject(new Error('Database connection failed'));
- *   res.json(post); // This line won't be reached if promise rejects
- * }));
- *
- * router.use(catchAsync((err: Error, req: Request, res: Response, next: NextFunction) => {
- *    console.error("Caught by error handler:", err);
- *    res.status(500).send('An error occurred');
- * }));
- *
- * @param fn The Express request handler or error handler function.
- */
-export function catchAsync<Fn extends AnyRequestHandler>(fn: Fn): Fn;
-
-/**
  * Dual-purpose utility that wraps Express middleware functions to handle
  * async errors, or is used as a class decorator to wrap controller methods.
  *
@@ -490,7 +610,7 @@ export function catchAsync(
 
   // If it's not a class constructor, it must be a function.
   if (isFunction(target)) {
-    return wrapHandler(target as AnyRequestHandler);
+    return wrapHandler(target as InternalHandler);
   }
 
   throw new TypeError("Target must be a function or a class constructor");
