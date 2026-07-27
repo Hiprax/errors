@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Security
+
+- Removed a reflected-XSS sink (CWE-79) from the type-level test fixtures, reported by CodeQL as `js/reflected-xss`. Two handler bodies passed `req.params.id` straight to `res.json(...)`; Express serializes a bare string as the entire response body without escaping `<`, which is the risk its `json escape` setting exists to mitigate, so a user-controlled string reaching that sink is a genuine pattern to avoid. **The published package was never affected**: the flow existed only in `tests/types/catchAsync.test-d.ts`, a file that is never executed, never registered on a server, and never published (`files: ["dist"]`), and `dist/` is byte-identical before and after this change. The object form `res.json({ id: ... })` used elsewhere in the same file is not a sink, because reflected XSS requires a string to reach the response body. The bodies now assert the parameter typing directly rather than echoing the request, which is a stronger test: the new `params`-shape assertions pin the custom `Request<P>` type argument, which `res.json(req.params.id)` never did, since a `ParamsDictionary` index signature also yields a string for `.id` (`tests/types/catchAsync.test-d.ts`)
+
 ## [0.7.0] - 2026-07-27
 
 ### Changed

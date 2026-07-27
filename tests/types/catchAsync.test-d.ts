@@ -165,13 +165,25 @@ type _retThrowsAsync = Expect<
  * 4. Request / Response type arguments survive the wrapping.
  * ------------------------------------------------------------------------- */
 
+// Handler bodies here never write a request value into the response. Passing a
+// user-controlled string straight to `res.json(...)` is a reflected-XSS sink
+// (CWE-79): Express serializes a bare string as the entire body without escaping
+// `<`, which is why Express ships the `json escape` setting. The wrapping is what
+// these tests are about, so the parameter typing is asserted directly instead.
 const typedParams = catchAsync(
   async (rq: Request<{ id: string }>, rs: Response) => {
-    rs.json(rq.params.id);
+    void rq;
+    rs.json({ ok: true });
   }
 );
 type _paramsSurvive = Expect<
   Equal<Parameters<typeof typedParams>[0], Request<{ id: string }>>
+>;
+// Stronger than the old body: this pins the `params` shape itself, which
+// `rs.json(rq.params.id)` never did, since a `ParamsDictionary` index signature
+// also yields a string for `.id`.
+type _paramsShape = Expect<
+  Equal<Parameters<typeof typedParams>[0]["params"], { id: string }>
 >;
 const asTypedHandler: RequestHandler<{ id: string }> = typedParams;
 void asTypedHandler;
@@ -182,11 +194,15 @@ interface IdParams {
 }
 const namedParams = catchAsync(
   async (rq: Request<IdParams>, rs: Response) => {
-    rs.json(rq.params.id);
+    void rq;
+    rs.json({ ok: true });
   }
 );
 type _namedSurvive = Expect<
   Equal<Parameters<typeof namedParams>[0], Request<IdParams>>
+>;
+type _namedShape = Expect<
+  Equal<Parameters<typeof namedParams>[0]["params"], IdParams>
 >;
 
 interface AuthedRequest extends Request {
@@ -464,7 +480,9 @@ void (0 as unknown as [
   _decoratedMethodKeepsSourceArity,
   _mitigationHasFullArity,
   _paramsSurvive,
+  _paramsShape,
   _namedSurvive,
+  _namedShape,
   _subtypeSurvives,
   _errArity,
   _errNot3,
