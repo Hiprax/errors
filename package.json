@@ -64,7 +64,7 @@
     "node": ">=18.12"
   },
   "devDependencies": {
-    "@arethetypeswrong/cli": "^0.18.2",
+    "@arethetypeswrong/cli": "^0.18.5",
     "@types/express": "^5.0.6",
     "@types/jest": "^30.0.0",
     "@types/node": "^24.13.3",
@@ -81,5 +81,12 @@
   },
   "peerDependencies": {
     "express": ">=4.x"
+  },
+  "overrides": {
+    "esbuild": "^0.28.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "unrs-resolver@1.11.1": true
   }
 }

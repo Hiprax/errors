@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Security
+
+- Cleared all 10 `npm audit` advisories (3 low, 3 moderate, 4 high), every one of them in the development toolchain: `@babel/core`, `baseline-browser-mapping`, `body-parser`, `brace-expansion`, `browserslist`, `esbuild`, `fflate`, `form-data`, `js-yaml` and `qs`. `npm audit fix` (without `--force`) refreshed the lockfile within the existing ranges, and together with the esbuild override below `npm audit` now reports 0. The refreshed `baseline-browser-mapping` also removes the "data in this module is over two months old" warning that coverage runs printed. The published package has no runtime dependencies, and its build output (`dist/index.js`, `dist/index.mjs`, `dist/index.d.ts`, `dist/index.d.mts`) is byte-identical before and after this change (`package-lock.json`)
+- Added `"overrides": { "esbuild": "^0.28.2" }`. The remaining advisory, esbuild GHSA-g7r4-m6w7-qqqr (arbitrary file read through the development server on Windows, low), is fixed only from esbuild 0.28.1 onward (0.27.7, the last 0.27 release, is still affected), while `tsup` 8.5.1 still declares `esbuild: ^0.27.0`, so `npm audit fix` cannot reach it. This project never runs the esbuild development server; the override only lifts the build tool onto the patched line, and the build output stays byte-identical. Remove the override once `tsup` accepts esbuild 0.28 on its own (`package.json`, `package-lock.json`)
+- Raised `@arethetypeswrong/cli` from `^0.18.2` to `^0.18.5`. The audit fix moves `fflate` to 0.8.3, which breaks `@arethetypeswrong/cli` 0.18.2 (`attw --pack .` fails with `error while checking file: Cannot read properties of undefined (reading 'filename')`); 0.18.5, whose core depends on `fflate ^0.8.3`, works and reports "No problems found" (`package.json`, `package-lock.json`)
+
+### Internal
+
+- Recorded the install-script review for the two toolchain packages whose scripts npm already runs, `esbuild@0.28.2` (`postinstall: node install.js`, which checks for the platform-specific binary, fetches it if the optional platform package is missing, and validates its version) and `unrs-resolver@1.11.1` (`postinstall: napi-postinstall ... check`), as `allowScripts` approvals written by `npm approve-scripts`. A fresh `npm ci` no longer prints npm 11's `allow-scripts` warning. The approvals are pinned to the installed versions, so a future bump of either package brings the warning back until it is reviewed again (`package.json`)
+- Known and deliberately left in place: a fresh `npm ci` still prints three `npm warn deprecated` lines, for `glob@10.5.0` (required by Jest 30.3's own packages as `^10.5.0` and by `tsup`'s `sucrase` 3.35.0), `glob@7.2.3` and `inflight@1.0.6` (both via `babel-plugin-istanbul` 7 and `test-exclude` 6). No advisory applies and `npm audit` reports 0. Clearing all three needs Jest 30.5 (which adds a native `@parcel/watcher` install script), a `sucrase` refresh, and forcing `test-exclude` 8 past `babel-plugin-istanbul` 8's `^7.0.1` range (`test-exclude` 7 still depends on `glob` 10); `test-exclude` 8 requires Node `20 || >=22`, which the Node 18 test leg does not meet, so it is left for a separate decision
+
 ## [0.7.1] - 2026-07-27
 
 ### Security
