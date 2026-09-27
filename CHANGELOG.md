@@ -2,9 +2,12 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-09-27
+
 ### Security
 
 - Releases now publish to npm through npm trusted publishing (OIDC) instead of a long-lived `NPM_TOKEN` secret, which has been deleted from the repository. The release workflow exchanges its GitHub Actions identity for a short-lived publish credential, so there is no npm token left to leak, rotate or expire, and every release still carries a provenance attestation. The workflow is split into three jobs, each with only the permissions it needs: `verify` (read-only) installs dependencies, runs every gate, builds `dist/` and records the tarball's integrity hash; `publish`, the only job with `id-token: write`, never installs or runs dependency code: it downloads the verified `dist/`, refuses to publish unless its tarball is byte-for-byte the one `verify` packed, checks that the npm CLI is at least 11.5.1 (the minimum for trusted publishing), and packs and publishes with `--ignore-scripts`, so no lifecycle script can run where a publish credential exists; `release`, the only job with `contents: write`, creates the GitHub Release. All three work on the same commit, resolved once by `verify`. A manually dispatched `tag` is checked out as `refs/tags/<tag>`, so a branch with the same name cannot be released in its place; every release run shares one concurrency group, so a recovery dispatch waits for a running release instead of racing it; each job has a timeout (15, 10 and 5 minutes); and the release notes are passed on with a random delimiter. The release jobs now run on Node 24, whose bundled npm supports trusted publishing (Node 22's npm 10 does not), no longer use a dependency cache, and pass the tag and other workflow values to their shell scripts through environment variables instead of interpolating them into the script. A release tag that is not exactly `vX.Y.Z` (for example `v1.0.0-rc.1`, which the `v*.*.*` trigger also matches and which would otherwise have been published under the `latest` dist-tag) is now rejected before anything is built (`.github/workflows/release.yml`)
+- This release carries no runtime or type-declaration change. `dist/` is byte-identical to `0.8.0`, so upgrading is a no-op for consumers; the version exists so the new publishing path ships and is exercised end to end, and it is the first version published through trusted publishing (`package.json`)
 
 ## [0.8.0] - 2026-09-27
 
