@@ -325,4 +325,30 @@ describe.each(MAJORS)("catchAsync through real %s", (_label, createApp) => {
       expect(leaked).toEqual([]);
     });
   });
+
+  describe("decorated controller over a decorated base", () => {
+    const dbDown = httpErrors.serviceUnavailable("db down");
+
+    @catchAsync
+    class Base {}
+
+    @catchAsync
+    class Users extends Base {
+      async show() {
+        throw dbDown;
+      }
+    }
+    const users = new Users();
+
+    it("routes the subclass's own async method's rejection", async () => {
+      const { app, errorsSeen, leaked } = buildApp(createApp, "/users", users.show);
+
+      const response = await get(app, "/users");
+
+      expectErrorResponse(response, 503, "Service Unavailable", "db down");
+      expect(errorsSeen).toHaveLength(1);
+      expect(errorsSeen[0]).toBe(dbDown);
+      expect(leaked).toEqual([]);
+    });
+  });
 });

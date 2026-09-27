@@ -729,6 +729,231 @@ describe("catchAsync", () => {
     });
   });
 
+  describe("Decorated subclass of a decorated class (own-property marker)", () => {
+    // A subclass constructor's [[Prototype]] is its parent constructor, so it
+    // inherits the parent's static properties, the WRAPPED marker included.
+    // Only a marker the subclass owns may make decorating it a no-op.
+    const WRAPPED = Symbol.for("@hiprax/errors:catchAsync.wrapped");
+
+    /**
+     * Builds a fresh decorated `Base` and a decorated `Child extends Base`.
+     * The `...BeforeChild` values are captured after `Base` was decorated and
+     * before `Child` was, so a test can prove the child's decoration left the
+     * parent alone.
+     */
+    function defineHierarchy() {
+      const baseError = new Error("base boom");
+      const ownError = new Error("child boom");
+      const syncError = new Error("child sync boom");
+
+      @catchAsync
+      class Base {
+        async base(_req: Request, _res: Response, _next: NextFunction) {
+          throw baseError;
+        }
+      }
+      const baseBeforeChild = Base.prototype.base;
+      const baseDescriptorBeforeChild = Object.getOwnPropertyDescriptor(
+        Base.prototype,
+        "base"
+      );
+      const baseOwnKeysBeforeChild = Reflect.ownKeys(Base.prototype);
+
+      @catchAsync
+      class Child extends Base {
+        async own(_req: Request, _res: Response, _next: NextFunction) {
+          throw ownError;
+        }
+
+        ownSync(_req: Request, _res: Response, _next: NextFunction) {
+          throw syncError;
+        }
+      }
+
+      return {
+        Base,
+        Child,
+        baseBeforeChild,
+        baseDescriptorBeforeChild,
+        baseOwnKeysBeforeChild,
+        baseError,
+        ownError,
+        syncError,
+      };
+    }
+
+    it("wraps the child's own async method, so its rejection resolves to undefined and reaches next once", async () => {
+      const { Child, ownError } = defineHierarchy();
+      const child = new Child();
+
+      await expect(
+        child.own(mockReq as Request, mockRes as Response, mockNext)
+      ).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      expect(mockNext.mock.calls[0][0]).toBe(ownError);
+    });
+
+    it("wraps the child's own sync method, so its throw reaches next instead of the caller", () => {
+      const { Child, syncError } = defineHierarchy();
+      const child = new Child();
+
+      let result: unknown = "not called";
+      expect(() => {
+        result = child.ownSync(mockReq as Request, mockRes as Response, mockNext);
+      }).not.toThrow();
+      expect(result).toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      expect(mockNext.mock.calls[0][0]).toBe(syncError);
+    });
+
+    it("shadows the parent's already-wrapped method onto the child by reference instead of re-wrapping it", async () => {
+      const { Base, Child, baseError } = defineHierarchy();
+      const child = new Child();
+
+      await expect(
+        child.base(mockReq as Request, mockRes as Response, mockNext)
+      ).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      expect(mockNext.mock.calls[0][0]).toBe(baseError);
+      // Identity alone cannot tell reuse from a re-wrap attempt, because
+      // wrapHandler returns an already-wrapped function unchanged; the reuse
+      // branch itself is pinned by "reuses a parent-wrapped method by
+      // reference when the child is decorated" below.
+      expect(Object.getOwnPropertyDescriptor(Child.prototype, "base")?.value).toBe(
+        Base.prototype.base
+      );
+    });
+
+    it("leaves the decorated parent's prototype untouched when the child is decorated", () => {
+      const {
+        Base,
+        baseBeforeChild,
+        baseDescriptorBeforeChild,
+        baseOwnKeysBeforeChild,
+      } = defineHierarchy();
+
+      expect(Base.prototype.base).toBe(baseBeforeChild);
+      expect(Object.getOwnPropertyDescriptor(Base.prototype, "base")).toEqual(
+        baseDescriptorBeforeChild
+      );
+      // No child method (own, ownSync) and no extra key leaked onto the parent.
+      expect(Reflect.ownKeys(Base.prototype)).toEqual(baseOwnKeysBeforeChild);
+      expect(Reflect.ownKeys(Base.prototype)).toEqual(["constructor", "base"]);
+    });
+
+    it("gives the child its own marker, so re-applying catchAsync to it is a no-op", () => {
+      const { Child } = defineHierarchy();
+
+      expect(Object.getOwnPropertyDescriptor(Child, WRAPPED)?.value).toBe(true);
+
+      const ownBefore = Child.prototype.own;
+      expect(catchAsync(Child)).toBe(Child);
+      expect(Child.prototype.own).toBe(ownBefore);
+    });
+
+    it("wraps a subclass of a class wrapped by a manual catchAsync(...) call", async () => {
+      const kidError = new Error("kid boom");
+      const Parent = catchAsync(
+        class ParentController {
+          async parentOwn(_req: Request, _res: Response, _next: NextFunction) {
+            throw new Error("parent boom");
+          }
+        }
+      );
+      class Kid extends Parent {
+        async kidOwn(_req: Request, _res: Response, _next: NextFunction) {
+          throw kidError;
+        }
+      }
+      const originalKidOwn = Kid.prototype.kidOwn;
+      const parentOwnBeforeKid = Parent.prototype.parentOwn;
+
+      expect(catchAsync(Kid)).toBe(Kid);
+      expect(Kid.prototype.kidOwn).not.toBe(originalKidOwn);
+      expect(
+        Object.getOwnPropertyDescriptor(Parent.prototype, "parentOwn")?.value
+      ).toBe(parentOwnBeforeKid);
+
+      const kid = new Kid();
+      await expect(
+        kid.kidOwn(mockReq as Request, mockRes as Response, mockNext)
+      ).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      expect(mockNext.mock.calls[0][0]).toBe(kidError);
+    });
+
+    it("wraps an undecorated middle class's methods onto a decorated leaf of a decorated root", async () => {
+      const bError = new Error("b boom");
+      const cError = new Error("c boom");
+
+      @catchAsync
+      class A {
+        async aOwn(_req: Request, _res: Response, _next: NextFunction) {
+          throw new Error("a boom");
+        }
+      }
+      class B extends A {
+        async bOnly(_req: Request, _res: Response, _next: NextFunction) {
+          throw bError;
+        }
+      }
+      const originalBOnly = B.prototype.bOnly;
+
+      @catchAsync
+      class C extends B {
+        async cOwn(_req: Request, _res: Response, _next: NextFunction) {
+          throw cError;
+        }
+      }
+
+      const bOnlyOnC = Object.getOwnPropertyDescriptor(C.prototype, "bOnly")?.value;
+      expect(bOnlyOnC).toEqual(expect.any(Function));
+      expect(bOnlyOnC).not.toBe(originalBOnly);
+      expect(B.prototype.bOnly).toBe(originalBOnly);
+      expect(Object.getOwnPropertyDescriptor(C.prototype, "aOwn")?.value).toBe(
+        A.prototype.aOwn
+      );
+
+      const c = new C();
+      await expect(
+        c.bOnly(mockReq as Request, mockRes as Response, mockNext)
+      ).resolves.toBeUndefined();
+      await expect(
+        c.cOwn(mockReq as Request, mockRes as Response, mockNext)
+      ).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(2);
+      expect(mockNext.mock.calls[0][0]).toBe(bError);
+      expect(mockNext.mock.calls[1][0]).toBe(cError);
+    });
+
+    it("wraps a plain function whose [[Prototype]] is a wrapped handler (inherited marker, not own)", () => {
+      const plainError = new Error("plain boom");
+      const inner = catchAsync(function other(
+        _req: Request,
+        _res: Response,
+        _next: NextFunction
+      ) {
+        throw new Error("other boom");
+      });
+      function plain(_req: Request, _res: Response, _next: NextFunction) {
+        throw plainError;
+      }
+      Object.setPrototypeOf(plain, inner);
+
+      const wrapped = catchAsync(plain);
+      expect(wrapped).not.toBe(plain);
+      expect(wrapped).not.toBe(inner);
+
+      let result: unknown = "not called";
+      expect(() => {
+        result = wrapped(mockReq as Request, mockRes as Response, mockNext);
+      }).not.toThrow();
+      expect(result).toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      expect(mockNext.mock.calls[0][0]).toBe(plainError);
+    });
+  });
+
   describe("Idempotence guard (Task 10)", () => {
     it("returns the same wrapper when catchAsync is applied twice to a function", () => {
       const handler = (req: Request, res: Response, next: NextFunction) => {
@@ -1156,9 +1381,12 @@ describe("catchAsync", () => {
     });
 
     it("treats a Proxy whose WRAPPED-symbol read throws as not-yet-wrapped", () => {
-      // Triggers the catch in `isAlreadyWrapped` when `value[WRAPPED]` throws.
-      // Without the guard, `catchAsync` would propagate a hostile getter
-      // throw out of the wrapper construction step.
+      // Triggers the catch in `isAlreadyWrapped` when reading the marker
+      // throws. The helper reads the OWN descriptor, so the
+      // `getOwnPropertyDescriptor` trap is the one that reaches the catch; the
+      // `get` trap covers a plain `value[WRAPPED]` read. Without the guard,
+      // `catchAsync` would propagate a hostile trap's throw out of the wrapper
+      // construction step.
       const WRAPPED = Symbol.for("@hiprax/errors:catchAsync.wrapped");
       const inner = function hostile(
         _req: Request,
@@ -1174,11 +1402,19 @@ describe("catchAsync", () => {
           }
           return Reflect.get(target, prop, receiver);
         },
+        getOwnPropertyDescriptor(target, prop) {
+          if (prop === WRAPPED) {
+            throw new Error("hostile WRAPPED descriptor");
+          }
+          return Reflect.getOwnPropertyDescriptor(target, prop);
+        },
       });
 
       expect(() => catchAsync(proxy as any)).not.toThrow();
       const wrapped = catchAsync(proxy as any) as any;
       expect(typeof wrapped).toBe("function");
+      // Not-yet-wrapped means a fresh wrapper, never the proxy handed back.
+      expect(wrapped).not.toBe(proxy);
       // The wrapper itself behaves normally: invoking it forwards to next.
       wrapped(mockReq as Request, mockRes as Response, mockNext);
       expect(mockNext).toHaveBeenCalledTimes(1);

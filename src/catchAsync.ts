@@ -92,8 +92,14 @@ const WRAPPED: symbol = Symbol.for("@hiprax/errors:catchAsync.wrapped");
 /**
  * Returns true when the given value has already been wrapped by catchAsync.
  *
+ * Only an OWN marker counts. A subclass constructor's prototype is its parent
+ * constructor, so it inherits the parent's static properties, the marker
+ * included; an inherited marker says the parent was wrapped, not the value
+ * itself. `markWrapped` always writes an own property, so every marker the
+ * library writes is still recognized.
+ *
  * @param value Any value (typically a function or class).
- * @returns True if the value carries the WRAPPED marker.
+ * @returns True if the value carries its own WRAPPED marker.
  */
 function isAlreadyWrapped(value: unknown): boolean {
   /* istanbul ignore next -- defensive: every internal call site
@@ -105,7 +111,12 @@ function isAlreadyWrapped(value: unknown): boolean {
    * never reach this helper through the public API. */
   if (typeof value !== "function" && typeof value !== "object") return false;
   try {
-    return (value as Record<symbol, unknown>)[WRAPPED] === true;
+    // Own property only. A plain `value[WRAPPED]` read walks the prototype
+    // chain, and a subclass constructor's prototype is its parent constructor,
+    // so a decorated parent's marker would turn decorating the subclass into a
+    // silent no-op.
+    const descriptor = Object.getOwnPropertyDescriptor(value, WRAPPED);
+    return descriptor !== undefined && descriptor.value === true;
   } catch {
     return false;
   }
