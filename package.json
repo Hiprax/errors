@@ -85,10 +85,14 @@
     "express": ">=4.x"
   },
   "overrides": {
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "test-exclude": {
+      "glob": "^13.0.6"
+    }
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
-    "unrs-resolver@1.11.1": true
+    "@parcel/watcher@2.6.0": true,
+    "unrs-resolver@1.12.2": true
   }
 }

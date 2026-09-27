@@ -1603,4 +1603,156 @@ describe("catchAsync", () => {
       expect(mockNext.mock.calls[0][0]).toBe(err);
     });
   });
+
+  describe("Non-Error values whose conversion to an Error throws", () => {
+    // The wrapper turns a non-Error throw or rejection into an Error whose
+    // message embeds `String(value)`. That conversion throws for a
+    // null-prototype object and for an object whose `toString` throws, and
+    // the `instanceof Error` check itself throws for a Proxy whose
+    // `getPrototypeOf` trap throws or that has been revoked. None of that may
+    // escape: on the async path an escape rejects the wrapper's promise
+    // instead of reaching `next`, which Express 4 leaves as an unhandled
+    // rejection and a hung request.
+    const UNPRINTABLE = "[unprintable object]";
+
+    function nullPrototypeObject(): object {
+      const value = Object.create(null) as object;
+      // Precondition: this value really cannot be converted to a string.
+      expect(() => String(value)).toThrow(TypeError);
+      return value;
+    }
+
+    it("forwards an async rejection with a null-prototype object to next instead of rejecting", async () => {
+      const reason = nullPrototypeObject();
+      const handler = catchAsync(async () => {
+        throw reason;
+      });
+
+      const result: unknown = handler(mockReq as Request, mockRes as Response, mockNext);
+
+      await expect(result).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      const forwarded = mockNext.mock.calls[0][0];
+      expect(forwarded).toBeInstanceOf(Error);
+      expect(forwarded).not.toBeInstanceOf(TypeError);
+      expect((forwarded as Error).message).toBe(`Non-Error thrown/rejected: ${UNPRINTABLE}`);
+    });
+
+    it("forwards a thenable rejection whose toString throws, never the toString error", async () => {
+      const toStringError = new Error("toString boom");
+      const reason = {
+        toString(): string {
+          throw toStringError;
+        },
+      };
+      expect(() => String(reason)).toThrow(toStringError);
+      const handler = catchAsync(() => ({
+        then(_onFulfilled: unknown, onRejected: (value: unknown) => void) {
+          onRejected(reason);
+        },
+      }));
+
+      const result: unknown = handler(mockReq as Request, mockRes as Response, mockNext);
+
+      await expect(result).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      const forwarded = mockNext.mock.calls[0][0];
+      expect(forwarded).not.toBe(toStringError);
+      expect(forwarded).toBeInstanceOf(Error);
+      expect((forwarded as Error).message).toBe(`Non-Error thrown/rejected: ${UNPRINTABLE}`);
+    });
+
+    it("forwards an async rejection whose instanceof check throws (hostile Proxy) to next", async () => {
+      const trapError = new Error("getPrototypeOf boom");
+      const reason = new Proxy(
+        {},
+        {
+          getPrototypeOf() {
+            throw trapError;
+          },
+        }
+      );
+      expect(() => reason instanceof Error).toThrow(trapError);
+      const handler = catchAsync(async () => {
+        throw reason;
+      });
+
+      const result: unknown = handler(mockReq as Request, mockRes as Response, mockNext);
+
+      await expect(result).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      const forwarded = mockNext.mock.calls[0][0];
+      expect(forwarded).toBeInstanceOf(Error);
+      expect(forwarded).not.toBe(trapError);
+      expect(forwarded).not.toBe(reason);
+      expect((forwarded as Error).message).toBe(`Non-Error thrown/rejected: ${UNPRINTABLE}`);
+    });
+
+    it("forwards an async rejection with a revoked Proxy to next, described by its typeof", async () => {
+      // A function target makes `typeof` report "function", which pins that
+      // the fallback names the value's type rather than a fixed word.
+      const { proxy, revoke } = Proxy.revocable(function target() {}, {});
+      revoke();
+      expect(typeof proxy).toBe("function");
+      expect(() => proxy instanceof Error).toThrow(TypeError);
+      const handler = catchAsync(async () => {
+        throw proxy;
+      });
+
+      const result: unknown = handler(mockReq as Request, mockRes as Response, mockNext);
+
+      await expect(result).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      const forwarded = mockNext.mock.calls[0][0];
+      expect(forwarded).toBeInstanceOf(Error);
+      expect(forwarded).not.toBe(proxy);
+      expect(forwarded).not.toBeInstanceOf(TypeError);
+      expect((forwarded as Error).message).toBe(
+        "Non-Error thrown/rejected: [unprintable function]"
+      );
+    });
+
+    it("forwards a synchronous throw of a null-prototype object to next instead of throwing", () => {
+      const thrown = nullPrototypeObject();
+      const handler = catchAsync(() => {
+        throw thrown;
+      });
+
+      let result: unknown = "not called";
+      expect(() => {
+        result = handler(mockReq as Request, mockRes as Response, mockNext);
+      }).not.toThrow();
+      expect(result).toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      const forwarded = mockNext.mock.calls[0][0];
+      expect(forwarded).toBeInstanceOf(Error);
+      expect(forwarded).not.toBeInstanceOf(TypeError);
+      expect((forwarded as Error).message).toBe(
+        `Non-Error thrown synchronously: ${UNPRINTABLE}`
+      );
+    });
+
+    it("keeps the exact messages for non-Error values whose conversion succeeds", async () => {
+      const syncHandler = catchAsync(() => {
+        throw 42;
+      });
+      syncHandler(mockReq as Request, mockRes as Response, mockNext);
+
+      const asyncHandler = catchAsync(async () => {
+        throw Symbol("reason");
+      });
+      await expect(
+        asyncHandler(mockReq as Request, mockRes as Response, mockNext)
+      ).resolves.toBeUndefined();
+
+      expect(mockNext).toHaveBeenCalledTimes(2);
+      expect((mockNext.mock.calls[0][0] as Error).message).toBe(
+        "Non-Error thrown synchronously: 42"
+      );
+      expect((mockNext.mock.calls[1][0] as Error).message).toBe(
+        "Non-Error thrown/rejected: Symbol(reason)"
+      );
+      expect((mockNext.mock.calls[1][0] as Error).message).not.toContain("[unprintable");
+    });
+  });
 });

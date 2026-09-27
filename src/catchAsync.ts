@@ -25,10 +25,10 @@ type ResLike = Response<any, any>;
  *
  * The wrapper forwards the handler's own return value on the success path
  * (`return result`), and returns `undefined` when the handler throws
- * synchronously, when its promise rejects, or when no `next` was supplied. For
- * an async handler the wrapper adopts the handler's thenable into a native
- * `Promise` and returns a *new* promise resolving to either the handler's value
- * or `undefined`, which is why the promise case widens inside the
+ * synchronously or when no `next` was supplied. For an async handler the
+ * wrapper adopts the handler's thenable into a native `Promise` and returns a
+ * *new* promise resolving to either the handler's value or, when the handler's
+ * promise rejects, `undefined`, which is why the promise case widens inside the
  * `Promise<...>` rather than outside it. Any `PromiseLike` result, even one
  * with only a `then` method, comes back as a native `Promise`.
  *
@@ -155,6 +155,32 @@ function isFunction(fn: unknown): fn is Function {
 }
 
 /**
+ * Returns the thrown or rejected value itself when it is an `Error`, and
+ * otherwise a new `Error` whose message is `prefix`, then `": "`, then
+ * `String(value)`.
+ *
+ * Never throws. `String(value)` throws for a value that has no string form (a
+ * null-prototype object, an object whose `toString` throws), and `instanceof`
+ * throws for a Proxy whose `getPrototypeOf` trap throws or that has been
+ * revoked. Such a throw inside the wrapper's rejection handler would reject
+ * the promise it returns instead of reaching `next`, which Express 4 leaves as
+ * an unhandled rejection and a hung request, so the message falls back to the
+ * value's `typeof`, which cannot throw.
+ *
+ * @param value The thrown or rejected value.
+ * @param prefix Describes how the value left the handler.
+ * @returns An `Error` to hand to `next`.
+ */
+function toError(value: unknown, prefix: string): Error {
+  try {
+    if (value instanceof Error) return value;
+    return new Error(`${prefix}: ${String(value)}`);
+  } catch {
+    return new Error(`${prefix}: [unprintable ${typeof value}]`);
+  }
+}
+
+/**
  * Checks if a function is a class constructor by inspecting its string representation.
  * This is the reliable ES2022+ way to detect class constructors, since duck-typing
  * (checking for .prototype) is true for ALL regular (non-arrow) functions.
@@ -235,10 +261,7 @@ function wrapHandler<Fn extends InternalHandler>(fn: Fn): Fn {
           // promise back unchanged, so an async handler behaves as before.
           return Promise.resolve(result as PromiseLike<unknown>).catch((err) => {
             if (!hasCalledNext) {
-              const errorToPass =
-                err instanceof Error
-                  ? err
-                  : new Error(`Non-Error thrown/rejected: ${String(err)}`);
+              const errorToPass = toError(err, "Non-Error thrown/rejected");
               try {
                 wrappedNext(errorToPass);
               } catch {
@@ -253,10 +276,7 @@ function wrapHandler<Fn extends InternalHandler>(fn: Fn): Fn {
         return result;
       } catch (err) {
         if (!hasCalledNext) {
-          const errorToPass =
-            err instanceof Error
-              ? err
-              : new Error(`Non-Error thrown synchronously: ${String(err)}`);
+          const errorToPass = toError(err, "Non-Error thrown synchronously");
           wrappedNext(errorToPass);
         }
         return undefined;

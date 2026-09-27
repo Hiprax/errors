@@ -224,6 +224,36 @@ describe.each(MAJORS)("catchAsync through real %s", (_label, createApp) => {
     expect(leaked).toEqual([]);
   });
 
+  it("answers a rejection with a value String() cannot convert with the JSON error body", async () => {
+    // A null-prototype object has no string form; building the wrapper's
+    // message from it must not break the path to `next` (on Express 4 that
+    // would be an orphan rejection and a hung request).
+    const reason = Object.create(null) as object;
+    const { app, errorsSeen, leaked } = buildApp(
+      createApp,
+      "/unprintable",
+      catchAsync(async () => {
+        throw reason;
+      })
+    );
+
+    const response = await get(app, "/unprintable");
+
+    expectErrorResponse(
+      response,
+      500,
+      "Internal Server Error",
+      "Non-Error thrown/rejected: [unprintable object]"
+    );
+    expect(errorsSeen).toHaveLength(1);
+    expect(errorsSeen[0]).toBeInstanceOf(Error);
+    expect((errorsSeen[0] as Error).message).toBe(
+      "Non-Error thrown/rejected: [unprintable object]"
+    );
+    expect(errorsSeen[0]).not.toBe(reason);
+    expect(leaked).toEqual([]);
+  });
+
   it("lets a successful async handler respond without touching the error pipeline", async () => {
     const { app, errorsSeen, leaked } = buildApp(
       createApp,
@@ -408,21 +438,30 @@ describe("catchAsync return value through real Express 5", () => {
     };
     process.on("deprecation", listener);
     try {
-      const { app, errorsSeen, leaked } = buildApp(
-        express5,
-        "/wrapped",
-        catchAsync((_req, res) => {
-          const p = Promise.resolve().then(() => {
-            res.json({ ok: true });
-          });
-          return new Wrapper(p);
-        })
-      );
+      const wrapped = catchAsync((_req, res) => {
+        const p = Promise.resolve().then(() => {
+          res.json({ ok: true });
+        });
+        return new Wrapper(p);
+      });
+      // Records exactly what the router receives, so the test also proves the
+      // value is a native promise rather than merely not deprecated (returning
+      // `undefined` would avoid the deprecation too).
+      const handedToRouter: unknown[] = [];
+      const { app, errorsSeen, leaked } = buildApp(express5, "/wrapped", (req, res, next) => {
+        const returned = wrapped(req, res, next);
+        handedToRouter.push(returned);
+        return returned;
+      });
 
       const response = await get(app, "/wrapped");
 
       expect(response.status).toBe(200);
       expect(response.body).toEqual({ ok: true });
+      expect(handedToRouter).toHaveLength(1);
+      expect(handedToRouter[0]).toBeInstanceOf(Promise);
+      expect((handedToRouter[0] as Promise<unknown>).constructor).toBe(Promise);
+      expect(handedToRouter[0]).not.toBeInstanceOf(Wrapper);
       expect(errorsSeen).toEqual([]);
       expect(leaked).toEqual([]);
       expect(deprecations).toEqual([]);
