@@ -14,8 +14,10 @@
 
 - [ ] `npm run build` passes
 - [ ] `npm test` passes
+- [ ] `npm run test:coverage` passes (100% floor)
 - [ ] `npm run lint` passes
 - [ ] `npm run type-check` passes
+- [ ] `npm run test:types` passes
 - [ ] `npm run check-types-pack` passes (if changing exports / types)
 - [ ] CHANGELOG.md updated under the in-progress version section
 - [ ] Tests added or updated where appropriate

@@ -128,6 +128,8 @@ Express error middleware. Register it as the **last** middleware in your app.
 - If the JSON payload fails to serialize (circular references, `BigInt`, functions, symbols, etc.), the middleware retries with a sanitizing replacer that strips/normalizes the offending values.
 - If JSON serialization fails even after sanitization, it falls back to a plain-text response (`text/plain`) using the resolved status text so the client always receives *some* response.
 - If the mapper itself throws while normalizing the error, the middleware degrades to a generic 500 rather than letting the throw escape.
+- If reading `err.code` throws (a `code` getter that throws, or a revoked Proxy passed as the error), the error is treated as having no code. If listing the duplicate-key fields from `err.keyValue` throws for a `11000` error (a throwing getter, or a revoked Proxy as `keyValue`), the field list reads `unknown` and the response is still the 400 duplicate-key error. Either way the client gets the JSON payload instead of Express's HTML error page, and with `res.headersSent` the original error is still passed to `next`.
+- If reading `err.status` throws, the error is treated as having no `status` (see the default row of [`handleCommonErrors`](#handlecommonerrors)), so it still answers 500 with its own message.
 
 ```ts
 app.use(errorMiddleware);
@@ -150,6 +152,8 @@ app.use(createErrorMiddleware({ exposeServerErrors: false }));
 
 > Like the `stack` field, this redaction is production-gated: in development/test the real 5xx message is still shown so you can debug, and 4xx messages are never redacted.
 
+> **Redaction follows the resolved status.** Only a response whose final status is 500 or above is redacted, after the status has been resolved from `err.statusCode` / `err.status` (see [`handleCommonErrors`](#handlecommonerrors)) and from the `err.code` mappings. An error that carries a known 4xx `status` (one in the built-in status table) and no numeric `statusCode` therefore answers with its 4xx status and its own message, exactly like an error with the same numeric `statusCode`. For HTTP-client SDK errors such as Octokit's `RequestError` (whose `name` is `"HttpError"`), that message can include text from the upstream response body. In 0.7.1 and earlier such an error resolved to 500, so its message was redacted. A 5xx `status` is still redacted.
+
 ---
 
 ### `handleCommonErrors`
@@ -171,7 +175,9 @@ Maps common library/framework errors to `ErrorHandler` instances by `err.name`:
 | `SyntaxError`        | 400                     | Malformed JSON or invalid syntax                                                                                   |
 | `AggregateError`     | 500                     | Joins `err.errors[*].message` with `; `; original `AggregateError` attached as `cause` for full chain traversal     |
 | `ZodError`           | 400                     | Joins `err.issues[*].message` (Zod)                                                                                |
-| _(default)_          | `err.statusCode` or 500 | Passes through `err.message` if present                                                                            |
+| _(default)_          | `err.statusCode`, else `err.status`, else 500 | Passes through `err.message` if present (otherwise "Unhandled server error"). Only a numeric value counts, and a code outside the known 4xx/5xx table becomes 500 |
+
+> **Status resolution for other errors.** For an error whose `name` is not in the table, a numeric `err.statusCode` wins, and `err.status` is then not read at all. Without one, a numeric `err.status` is used, following Express's own convention (the response status comes from `err.status` or `err.statusCode`). The precedence differs from Express's default error handler, which checks `err.status` first; here `statusCode` wins so that every error with a numeric `statusCode` resolves exactly as before. This is what makes express-jwt's `UnauthorizedError` (`status` 401) and passport's `AuthenticationError` (`status`, 401 by default), which set no `statusCode`, answer with that status instead of 500. HTTP-client SDK errors that carry the upstream status as a numeric `status`, such as Octokit's `RequestError` (whose `name` is `"HttpError"`), pass that status through too, just as `AxiosError` upstream statuses do. A non-numeric `status` (for example the string `"401"`), a code outside the table (for example 299), or a `status` getter that throws resolves to 500.
 
 > **Cause chain.** Every mapper branch above (and every `err.code` mapping in `errorMiddleware` — `ENOENT`, `11000`, `EBADCSRFTOKEN`, `ECONNREFUSED` / `ECONNRESET` / `ETIMEDOUT`) preserves the original error on `.cause`. Structured loggers (Pino's `err` serializer, Sentry, Node 22+ `console.error`, OpenTelemetry's `exception.cause`) walk this chain to surface the underlying library-specific error (e.g. the original Mongoose validation, Axios `response.data`, Zod `issues[*].path`). The JSON response body intentionally omits `cause` to avoid leaking upstream payloads — read it from the live `Error` instance via your logger of choice.
 
@@ -277,8 +283,11 @@ on the decorated subclass without mutating parents).
 - **Manual call footgun.** You can write `const Wrapped = catchAsync(MyClass)` and
   export `Wrapped` instead of decorating in place. This works and is
   **idempotent** — wrapping an already-wrapped class or function returns the
-  same value, so `catchAsync(catchAsync(fn)) === catchAsync(fn)` and re-applying
-  the decorator does not double-wrap methods.
+  same value, so for `const w = catchAsync(fn)`, `catchAsync(w) === w`, and re-applying
+  the decorator does not double-wrap methods. Only the value itself counts as
+  already wrapped: a subclass of a wrapped class, or a function whose
+  `[[Prototype]]` is a wrapped handler, does not, so passing it to `catchAsync`
+  wraps it.
 
 - **Manual invocation requires `next`.** Wrapped handlers rely on the last
   positional argument being Express's `next` callback. If it is missing or is not
@@ -306,7 +315,34 @@ on the decorated subclass without mutating parents).
 - **Inheritance is isolated.** Decorating a subclass shadows inherited methods on
   the subclass's own prototype — it does **not** mutate the parent class. Sibling
   subclasses and direct uses of the parent class continue to use the original
-  unwrapped methods.
+  unwrapped methods. Decorating a subclass of a class that is itself decorated
+  works the same way: the subclass's own methods are wrapped, and the methods it
+  inherits from the decorated parent are copied onto its prototype by reference,
+  reusing the parent's wrappers rather than wrapping them twice.
+
+- **Any thenable result is adopted into a native `Promise`.** When a handler
+  returns a value with a `then` method, the wrapper adopts it with
+  `Promise.resolve(...)` and returns a native `Promise` that resolves to the
+  handler's value, or to `undefined` when it rejects (the rejection goes to
+  `next`, unless `next` was already called). Only `then` is required: a
+  `PromiseLike` without `catch` works, a `then` that throws counts as a
+  rejection, and a thenable's own `catch` is never called. Express 5's router
+  therefore receives a native promise for every thenable result and does not
+  log its "handlers that are Promise-like are deprecated" warning.
+  An instance of a `Promise` subclass comes back as a plain `Promise`, not as
+  the subclass.
+
+- **Non-`Error` throws are wrapped.** A thrown or rejected value that is not an
+  `Error` reaches `next` as an `Error` whose message is
+  `Non-Error thrown/rejected: <value>` (async rejection) or
+  `Non-Error thrown synchronously: <value>` (synchronous throw), where `<value>`
+  is `String(value)`. When that conversion itself throws, because `String()`
+  fails (a null-prototype object such as `Object.create(null)`, an object whose
+  `toString` throws) or `instanceof Error` fails (a revoked Proxy, a Proxy whose
+  `getPrototypeOf` trap throws), `<value>` is `[unprintable <typeof>]` instead,
+  for example `Non-Error thrown/rejected: [unprintable object]`, so the error
+  still reaches `next` rather than escaping the wrapper. `Error` instances are
+  forwarded as themselves.
 
 - **Express's arity contract.** Express identifies error-handling middleware by
   function arity: `length === 4` means error handler, `length === 3` means
@@ -422,11 +458,25 @@ async function call(url: string): Promise<unknown | ErrorPayload> {
 ## Testing
 
 ```bash
-npm test           # Jest suite covering all modules
-npm run test:types # compile-time assertions over the type signatures in src/
+npm test              # Jest suite covering all modules
+npm run test:coverage # the same suite with coverage, gated at 100%
+npm run test:types    # compile-time assertions over the type signatures in src/
 ```
 
-`npm test` runs the Jest suite. `npm run test:types` type-checks the whole `tests/`
+`npm test` runs the Jest suite. `npm run test:coverage` runs it with coverage
+and fails if statements, branches, functions or lines drop below 100% (the
+`coverageThreshold` in `jest.config.js`); CI runs the suite with coverage on
+every Node version in its matrix, so the same floor applies there.
+
+The suite includes integration tests that go through a real Express app with
+`supertest`, with nothing faked. `tests/catchAsync.integration.test.ts` runs
+its behavior cases against both supported majors, Express 4 (installed as the
+`express4` development alias) and Express 5, plus one Express 5-only check that
+the router receives a native promise; a harness test checks that the two really
+are different majors. `tests/errorMiddleware.integration.test.ts` runs against
+Express 5.
+
+`npm run test:types` type-checks the whole `tests/`
 tree, including `tests/types/*.test-d.ts`, which asserts things no runtime test can
 observe: that a wrapped handler reports the arity it actually has, that `Request`
 type arguments survive wrapping, and that invalid inputs stay rejected. It is a
