@@ -304,4 +304,28 @@ describe("errorMiddleware integration (supertest + real express)", () => {
       expect(response.status).not.toBe(500);
     });
   });
+
+  describe("hostile err.code accessor", () => {
+    it("answers 500 JSON, not Express's HTML error page, when the code getter throws", async () => {
+      const app = buildApp(() =>
+        Object.defineProperty(new Error("x"), "code", {
+          get(): never {
+            throw new Error("code getter boom");
+          },
+        })
+      );
+      const response = await request(app).get("/throw");
+      expect(response.status).toBe(500);
+      expect(response.type).toBe("application/json");
+      expect(response.type).not.toBe("text/html");
+      expect(response.body).toMatchObject({
+        success: false,
+        message: "x",
+        statusCode: 500,
+        statusText: "Internal Server Error",
+      });
+      // The getter's own error never reaches the client.
+      expect(response.text).not.toContain("code getter boom");
+    });
+  });
 });

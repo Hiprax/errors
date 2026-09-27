@@ -131,17 +131,36 @@ export function createErrorMiddleware(
       error = new ErrorHandler("Unexpected error occurred", 500);
     }
 
+    // Read `err.code` exactly once. If the read itself throws (e.g. a hostile
+    // error whose `code` getter throws, or a revoked Proxy), treat the error as
+    // having no code so the middleware can still produce a JSON response
+    // instead of letting the throw escape to Express's HTML final handler.
+    let code: unknown;
+    try {
+      code = err?.code;
+    } catch {
+      code = undefined;
+    }
+
     // Map various known Node/Mongo/Network codes to friendlier messages.
     // Each branch forwards the original error as `cause` so structured loggers
     // (Pino, Sentry, Node 22+ console.error) can walk `err.cause` back to the
     // raw upstream error (Mongo duplicate-key, FS ENOENT, network failure, etc.).
-    switch (err?.code) {
+    switch (code) {
       case "ENOENT":
         error = new ErrorHandler("Resource not found", 404, { cause: err });
         break;
       case 11000: {
-        const duplicateField =
-          Object.keys(err.keyValue || {}).join(", ") || "unknown";
+        // Same containment for the key listing: a throwing `keyValue` getter
+        // or a revoked Proxy as `keyValue` falls back to "unknown" and keeps
+        // the 400 duplicate-key response.
+        let duplicateField: string;
+        try {
+          duplicateField =
+            Object.keys(err.keyValue || {}).join(", ") || "unknown";
+        } catch {
+          duplicateField = "unknown";
+        }
         error = new ErrorHandler(
           `Duplicate entry for field(s): ${duplicateField}`,
           400,

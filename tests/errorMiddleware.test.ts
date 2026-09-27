@@ -400,6 +400,24 @@ describe("errorMiddleware", () => {
       expect(last.cause).toBe(original);
     });
 
+    it("forwards cause for the 11000 branch when the keyValue getter throws", () => {
+      const res = createRes();
+      const original = {
+        code: 11000,
+        get keyValue(): Record<string, unknown> {
+          throw new Error("keyValue getter boom");
+        },
+      };
+      expect(() => errorMiddleware(original, req, res, next)).not.toThrow();
+      expect((res as any).code).toBe(400);
+      const last = constructedErrors[constructedErrors.length - 1];
+      expect(last).toBeDefined();
+      expect(last.statusCode).toBe(400);
+      expect(last.message).toBe("Duplicate entry for field(s): unknown");
+      expect(last.message).not.toContain("keyValue getter boom");
+      expect(last.cause).toBe(original);
+    });
+
     it("forwards cause for EBADCSRFTOKEN (403) branch", () => {
       const res = createRes();
       const original = { code: "EBADCSRFTOKEN" };
@@ -663,6 +681,133 @@ describe("errorMiddleware", () => {
       expect((res as any).body.statusText).toBe("Internal Server Error");
       expect((res as any).body.message).toBe("x");
       expect((res as any).body.message).not.toBe("Unexpected error occurred");
+    });
+  });
+
+  describe("hostile err.code and err.keyValue accessors", () => {
+    // Defines a `code` accessor that throws on every read, the way a hostile
+    // or buggy error class (or a Proxy) can.
+    function withThrowingCode<T extends object>(target: T): T {
+      return Object.defineProperty(target, "code", {
+        get(): never {
+          throw new Error("code getter boom");
+        },
+      });
+    }
+
+    it("answers 500 JSON with the error's own message when the code getter throws", () => {
+      const res = createRes();
+      const err = withThrowingCode(new Error("x"));
+      expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
+      expect((res as any).code).toBe(500);
+      expect((res as any).body).toBeDefined();
+      expect((res as any).body.success).toBe(false);
+      expect((res as any).body.statusCode).toBe(500);
+      expect((res as any).body.statusText).toBe("Internal Server Error");
+      expect((res as any).body.message).toBe("x");
+      expect((res as any).body.message).not.toBe("Unexpected error occurred");
+      // The JSON path answered; the plain-text fallback was never reached.
+      expect((res as any).sentContentType).toBeUndefined();
+      expect((res as any).sentText).toBeUndefined();
+    });
+
+    it("keeps a numeric statusCode when the code getter throws", () => {
+      const res = createRes();
+      const err = withThrowingCode(
+        Object.assign(new Error("x"), { statusCode: 404 })
+      );
+      expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
+      expect((res as any).code).toBe(404);
+      expect((res as any).body.statusCode).toBe(404);
+      expect((res as any).body.statusText).toBe("Not Found");
+      expect((res as any).body.message).toBe("x");
+      expect((res as any).body.message).not.toBe("Unexpected error occurred");
+      expect((res as any).sentContentType).toBeUndefined();
+    });
+
+    it("lists 'unknown' for a duplicate key (11000) whose keyValue getter throws", () => {
+      const res = createRes();
+      const err = {
+        code: 11000,
+        get keyValue(): Record<string, unknown> {
+          throw new Error("keyValue getter boom");
+        },
+      };
+      expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
+      expect((res as any).code).toBe(400);
+      expect((res as any).body.statusText).toBe("Bad Request");
+      expect((res as any).body.message).toBe(
+        "Duplicate entry for field(s): unknown"
+      );
+      expect((res as any).body.message).not.toContain("keyValue getter boom");
+      expect((res as any).sentContentType).toBeUndefined();
+    });
+
+    it("lists 'unknown' for a duplicate key (11000) whose keyValue is a revoked Proxy", () => {
+      const res = createRes();
+      const { proxy, revoke } = Proxy.revocable({}, {});
+      revoke();
+      const err = { code: 11000, keyValue: proxy };
+      expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
+      expect((res as any).code).toBe(400);
+      expect((res as any).body.statusText).toBe("Bad Request");
+      expect((res as any).body.message).toBe(
+        "Duplicate entry for field(s): unknown"
+      );
+      expect((res as any).sentContentType).toBeUndefined();
+    });
+
+    it("delegates the original error to next once when headers are sent and the code getter throws", () => {
+      const res = createRes();
+      (res as any).headersSent = true;
+      const err = withThrowingCode(new Error("x"));
+      const nextSpy = jest.fn();
+      expect(() =>
+        errorMiddleware(err, req, res, nextSpy as unknown as NextFunction)
+      ).not.toThrow();
+      expect(nextSpy).toHaveBeenCalledTimes(1);
+      expect(nextSpy.mock.calls[0][0]).toBe(err);
+      // No response was written by the middleware itself.
+      expect((res as any).body).toBeUndefined();
+      expect((res as any).sent).toBeFalsy();
+      expect((res as any).code).toBeUndefined();
+    });
+
+    it("answers 500 JSON for a revoked Proxy passed as the error itself", () => {
+      // Every property read on a revoked Proxy throws: the mapper guard turns
+      // the `name` read into "Unexpected error occurred", and the `code` read
+      // must not escape either.
+      // The stack is only sent outside production, so pin the environment.
+      const originalEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = "development";
+      try {
+        const res = createRes();
+        const { proxy, revoke } = Proxy.revocable({}, {});
+        revoke();
+        expect(() => errorMiddleware(proxy, req, res, next)).not.toThrow();
+        expect((res as any).code).toBe(500);
+        expect((res as any).body.statusText).toBe("Internal Server Error");
+        expect((res as any).body.message).toBe("Unexpected error occurred");
+        expect((res as any).body.stack).toBe("Stack trace unavailable");
+        expect((res as any).sentContentType).toBeUndefined();
+      } finally {
+        process.env.NODE_ENV = originalEnv;
+      }
+    });
+
+    it("reads err.code exactly once", () => {
+      const res = createRes();
+      let reads = 0;
+      const err = Object.defineProperty(new Error("gone"), "code", {
+        get(): string {
+          reads += 1;
+          return "ENOENT";
+        },
+      });
+      errorMiddleware(err, req, res, next);
+      expect((res as any).code).toBe(404);
+      expect((res as any).body.message).toBe("Resource not found");
+      expect(reads).toBe(1);
     });
   });
 });
