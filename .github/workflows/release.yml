@@ -1,5 +1,19 @@
 name: Release
 
+# Publishes to npm through npm trusted publishing (OIDC): no npm token is stored
+# anywhere. The trusted publisher configured on npmjs.com names this repository
+# and this workflow file (release.yml), so renaming the file breaks publishing
+# until that configuration is updated.
+#
+# Three jobs, each holding only the permissions it needs:
+#   verify   read-only: installs dependencies, runs every gate, builds dist/
+#   publish  id-token: write: never installs or runs dependency code; it
+#            publishes the dist/ that verify built, after checking that the
+#            tarball is byte-for-byte the one verify packed
+#   release  contents: write: creates the GitHub Release
+# No job uses a dependency cache: a release build never restores state that
+# another workflow run could have written.
+
 on:
   push:
     tags:
@@ -7,40 +21,66 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to publish (must already exist, e.g. v0.5.1). Leave blank to publish from the current default branch."
+        description: "Tag to publish (must already exist, e.g. v0.5.1). Leave blank to publish the ref the workflow runs on (a tag ref is released as that tag)."
         required: false
         type: string
 
 permissions:
   contents: read
 
+# One group for every release run (tag push or manual dispatch), so a recovery
+# dispatch can never race the tag-push run it is recovering.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish to npm
+  verify:
+    name: Verify and build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     permissions:
-      contents: write
-      id-token: write
+      contents: read
+
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      integrity: ${{ steps.pack.outputs.integrity }}
 
     steps:
+      # A dispatched tag is qualified as refs/tags/..., so a branch that happens
+      # to share the tag's name can never be checked out in its place.
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Resolve the commit and tag being released
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ] && [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          fi
+          if [ -n "$TAG" ] && ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The release tag is not of the form vX.Y.Z. Refusing to publish."
+            exit 1
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
-          node-version: 22.x
-          registry-url: "https://registry.npmjs.org"
-          cache: "npm"
+          node-version: 24.x
+          package-manager-cache: false
 
       - name: Install dependencies
         run: npm ci
@@ -64,10 +104,11 @@ jobs:
         run: npm test
 
       - name: Verify package.json version matches tag
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        if: steps.resolve.outputs.tag != ''
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
         run: |
-          REF="${{ inputs.tag || github.ref_name }}"
-          TAG_VERSION="${REF#v}"
+          TAG_VERSION="${TAG#v}"
           PKG_VERSION="$(node -p "require('./package.json').version")"
           echo "Tag version: $TAG_VERSION"
           echo "Package version: $PKG_VERSION"
@@ -76,48 +117,138 @@ jobs:
             exit 1
           fi
 
+      # `npm pack --json` prints an array on npm 11 and an object keyed by
+      # package name on npm 12; the parser accepts both.
       - name: Verify tarball contents
-        run: npm pack --dry-run
+        id: pack
+        run: |
+          npm pack --dry-run --ignore-scripts
+          INTEGRITY="$(npm pack --dry-run --ignore-scripts --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);process.stdout.write((Array.isArray(j)?j[0]:Object.values(j)[0]).integrity)})')"
+          echo "Tarball integrity: $INTEGRITY"
+          echo "integrity=$INTEGRITY" >> "$GITHUB_OUTPUT"
 
-      - name: Publish to npm with provenance
-        run: npm publish --provenance --access public
+      - name: Upload the built package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC) and the provenance attestation
+
+    steps:
+      - name: Checkout the verified commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24.x
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Check the npm CLI supports trusted publishing
+        run: |
+          NPM_VERSION="$(npm --version)"
+          echo "npm $NPM_VERSION"
+          if ! node -e 'const need=[11,5,1];const have=process.argv[1].split(".").map(Number);for(let i=0;i<3;i++){if(have[i]>need[i])process.exit(0);if(have[i]<need[i])process.exit(1);}' "$NPM_VERSION"; then
+            echo "::error::npm $NPM_VERSION is older than 11.5.1, the minimum for npm trusted publishing."
+            exit 1
+          fi
+
+      - name: Download the built package
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dist
+          path: dist
+
+      - name: Confirm the tarball is the one verify packed
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          EXPECTED: ${{ needs.verify.outputs.integrity }}
+        run: |
+          npm pack --dry-run --ignore-scripts
+          ACTUAL="$(npm pack --dry-run --ignore-scripts --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);process.stdout.write((Array.isArray(j)?j[0]:Object.values(j)[0]).integrity)})')"
+          echo "Expected: $EXPECTED"
+          echo "Actual:   $ACTUAL"
+          if [ -z "$EXPECTED" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::The tarball differs from the one the verify job packed. Refusing to publish."
+            exit 1
+          fi
+
+      # No npm token: npm exchanges this job's OIDC identity for a short-lived
+      # publish credential (it overrides the placeholder token setup-node writes
+      # to .npmrc). --ignore-scripts here and on the pack calls above keeps
+      # lifecycle scripts out of the only job that can publish; the build
+      # already happened in verify.
+      - name: Publish to npm with provenance
+        run: npm publish --provenance --access public --ignore-scripts
+
+      - name: Summary
+        run: |
+          PKG_NAME="$(node -p "require('./package.json').name")"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          {
+            echo "Published $PKG_NAME@$PKG_VERSION through npm trusted publishing (OIDC), with provenance."
+            echo ""
+            echo "https://www.npmjs.com/package/$PKG_NAME/v/$PKG_VERSION"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Create GitHub Release
+    needs: [verify, publish]
+    if: needs.verify.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout the verified commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
 
       - name: Extract changelog notes for this release
         id: changelog
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          REF="${{ inputs.tag || github.ref_name }}"
-          VERSION="${REF#v}"
+          VERSION="${TAG#v}"
           notes="$(awk -v ver="$VERSION" '
             $0 ~ "^## \\["ver"\\]" { capture = 1; next }
             capture && /^## \[/ { exit }
             capture { print }
           ' CHANGELOG.md)"
           if [ -z "$notes" ]; then
-            notes="See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) for details."
+            notes="See [CHANGELOG.md](https://github.com/$REPOSITORY/blob/main/CHANGELOG.md) for details."
           fi
+          delimiter="EOF_$(openssl rand -hex 16)"
           {
-            echo "notes<<__EOF__"
+            echo "notes<<$delimiter"
             printf "%s\n" "$notes"
-            echo "__EOF__"
+            echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
         uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3.0.0
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: ${{ needs.verify.outputs.tag }}
           body: ${{ steps.changelog.outputs.notes }}
           draft: false
           prerelease: false
-
-      - name: Summary
-        run: |
-          PKG_NAME="$(node -p "require('./package.json').name")"
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          echo "Published $PKG_NAME@$PKG_VERSION" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "https://www.npmjs.com/package/$PKG_NAME/v/$PKG_VERSION" >> "$GITHUB_STEP_SUMMARY"
