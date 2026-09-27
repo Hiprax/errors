@@ -243,6 +243,27 @@ describe.each(MAJORS)("catchAsync through real %s", (_label, createApp) => {
     expect(leaked).toEqual([]);
   });
 
+  it("lets a handler returning a then-only thenable respond without touching the error pipeline", async () => {
+    const { app, errorsSeen, leaked } = buildApp(
+      createApp,
+      "/thenable",
+      catchAsync((_req, res) => ({
+        then(onFulfilled: (value: unknown) => void) {
+          res.json({ ok: true });
+          onFulfilled(undefined);
+        },
+      }))
+    );
+
+    const response = await get(app, "/thenable");
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ ok: true });
+    expect(response.body).not.toHaveProperty("success");
+    expect(errorsSeen).toEqual([]);
+    expect(leaked).toEqual([]);
+  });
+
   it("forwards only the first error when a handler calls next(err) and then throws", async () => {
     const first = httpErrors.conflict("first");
     const { app, errorsSeen, leaked } = buildApp(
@@ -350,5 +371,63 @@ describe.each(MAJORS)("catchAsync through real %s", (_label, createApp) => {
       expect(errorsSeen[0]).toBe(dbDown);
       expect(leaked).toEqual([]);
     });
+  });
+});
+
+// The only test in this file that returns a non-native thenable through
+// Express 5. depd warns once per call site per module registry, so a second
+// such route anywhere in this file could consume the warning first and make
+// this test pass vacuously.
+describe("catchAsync return value through real Express 5", () => {
+  it("hands the router a native Promise for a non-native thenable, so no Promise-like deprecation is logged", async () => {
+    /**
+     * A non-native thenable around a native promise. `then` never sends
+     * anything itself, so whichever of `then` or `catch` the wrapper uses,
+     * the response is sent exactly once, by the handler's own promise chain.
+     */
+    class Wrapper<T> implements PromiseLike<T> {
+      constructor(private readonly p: Promise<T>) {}
+
+      then<A = T, B = never>(
+        onFulfilled?: ((value: T) => A | PromiseLike<A>) | null,
+        onRejected?: ((reason: unknown) => B | PromiseLike<B>) | null
+      ): Wrapper<A | B> {
+        return new Wrapper(this.p.then(onFulfilled, onRejected));
+      }
+
+      catch<B = never>(
+        onRejected?: ((reason: unknown) => B | PromiseLike<B>) | null
+      ): Wrapper<T | B> {
+        return this.then(undefined, onRejected);
+      }
+    }
+
+    const deprecations: string[] = [];
+    const listener = (warning: Error) => {
+      deprecations.push(warning.message);
+    };
+    process.on("deprecation", listener);
+    try {
+      const { app, errorsSeen, leaked } = buildApp(
+        express5,
+        "/wrapped",
+        catchAsync((_req, res) => {
+          const p = Promise.resolve().then(() => {
+            res.json({ ok: true });
+          });
+          return new Wrapper(p);
+        })
+      );
+
+      const response = await get(app, "/wrapped");
+
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({ ok: true });
+      expect(errorsSeen).toEqual([]);
+      expect(leaked).toEqual([]);
+      expect(deprecations).toEqual([]);
+    } finally {
+      process.off("deprecation", listener);
+    }
   });
 });

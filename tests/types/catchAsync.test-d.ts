@@ -127,12 +127,29 @@ const returnsSync = catchAsync((rq: Request, rs: Response): number => {
 });
 type _retSync = Expect<Equal<ReturnType<typeof returnsSync>, number | undefined>>;
 
-// `WrappedResult` widens inside the promise, because the wrapper's `.catch()`
-// produces a new promise resolving to the value or `undefined`.
+// `WrappedResult` widens inside the promise, because the wrapper adopts the
+// result into a native promise whose rejection handler resolves to `undefined`.
 type _wrapAsync = Expect<
   Equal<WrappedResult<Promise<string>>, Promise<string | undefined>>
 >;
 type _wrapSync = Expect<Equal<WrappedResult<string>, string | undefined>>;
+
+// A `PromiseLike` result has only `then`, yet it is typed as a native
+// `Promise`, which is what the runtime returns: the wrapper adopts any thenable
+// into a native promise instead of calling a `catch` it may not have.
+type _wrapThenable = Expect<
+  Equal<WrappedResult<PromiseLike<number>>, Promise<number | undefined>>
+>;
+const returnsThenable = catchAsync(
+  (rq: Request, rs: Response): PromiseLike<string> => {
+    void rq;
+    void rs;
+    return { then: (onFulfilled) => Promise.resolve("ok").then(onFulfilled) };
+  }
+);
+type _retThenable = Expect<
+  Equal<ReturnType<typeof returnsThenable>, Promise<string | undefined>>
+>;
 
 // `never` must be handled BEFORE the promise branch. TypeScript infers `never`
 // for a non-async function expression that only throws, and

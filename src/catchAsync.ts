@@ -26,9 +26,11 @@ type ResLike = Response<any, any>;
  * The wrapper forwards the handler's own return value on the success path
  * (`return result`), and returns `undefined` when the handler throws
  * synchronously, when its promise rejects, or when no `next` was supplied. For
- * an async handler the `.catch()` produces a *new* promise resolving to either
- * the handler's value or `undefined`, which is why the promise case widens
- * inside the `Promise<...>` rather than outside it.
+ * an async handler the wrapper adopts the handler's thenable into a native
+ * `Promise` and returns a *new* promise resolving to either the handler's value
+ * or `undefined`, which is why the promise case widens inside the
+ * `Promise<...>` rather than outside it. Any `PromiseLike` result, even one
+ * with only a `then` method, comes back as a native `Promise`.
  *
  * The `never` case is checked first and is not redundant. TypeScript infers
  * `never` for a non-async function expression whose body only throws, and
@@ -227,7 +229,11 @@ function wrapHandler<Fn extends InternalHandler>(fn: Fn): Fn {
       try {
         const result = (fn as Function).apply(this, args);
         if (result && typeof (result as any).then === "function") {
-          return (result as Promise<any>).catch((err) => {
+          // Adopt the thenable instead of calling its `.catch`: `PromiseLike`
+          // guarantees only `then`, and Express 5's router deprecates a
+          // non-native promise return. `Promise.resolve` hands a native
+          // promise back unchanged, so an async handler behaves as before.
+          return Promise.resolve(result as PromiseLike<unknown>).catch((err) => {
             if (!hasCalledNext) {
               const errorToPass =
                 err instanceof Error

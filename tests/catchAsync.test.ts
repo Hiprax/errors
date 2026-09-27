@@ -1442,4 +1442,165 @@ describe("catchAsync", () => {
       expect(throwingNext).toHaveBeenCalledTimes(1);
     });
   });
+
+  describe("Thenable results are adopted into a native Promise", () => {
+    // `PromiseLike` guarantees `then` and nothing else, so the wrapper must
+    // not call `catch` on a handler's result. Adopting the result into a
+    // native promise also means Express 5's router never sees a non-native
+    // thenable.
+
+    type Settle = (
+      onFulfilled: (value: unknown) => void,
+      onRejected: (reason: unknown) => void
+    ) => void;
+
+    /**
+     * A thenable that has `then` and nothing else. Build it outside the
+     * handler, so a failed precondition fails the test instead of being
+     * caught by the wrapper and forwarded to `next`.
+     */
+    function thenOnly(settle: Settle): { then: Settle } {
+      const thenable = { then: settle };
+      // Precondition: no `catch` to fall back on, own or inherited.
+      expect(Object.keys(thenable)).toEqual(["then"]);
+      expect("catch" in thenable).toBe(false);
+      return thenable;
+    }
+
+    it("returns a native Promise that resolves to a then-only thenable's value without calling next", async () => {
+      const thenable = thenOnly((onFulfilled) => onFulfilled("ok"));
+      const handler = catchAsync(() => thenable);
+
+      const result: unknown = handler(mockReq as Request, mockRes as Response, mockNext);
+
+      expect(result).toBeInstanceOf(Promise);
+      expect((result as Promise<unknown>).constructor).toBe(Promise);
+      await expect(result).resolves.toBe("ok");
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it("forwards a then-only thenable's rejection to next as the original error, not a TypeError", async () => {
+      const boom = new Error("thenable boom");
+      const thenable = thenOnly((_onFulfilled, onRejected) => onRejected(boom));
+      const handler = catchAsync(() => thenable);
+
+      const result: unknown = handler(mockReq as Request, mockRes as Response, mockNext);
+
+      expect(result).toBeInstanceOf(Promise);
+      expect((result as Promise<unknown>).constructor).toBe(Promise);
+      await expect(result).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      expect(mockNext.mock.calls[0][0]).toBe(boom);
+      expect(mockNext.mock.calls[0][0]).not.toBeInstanceOf(TypeError);
+    });
+
+    it("wraps a then-only thenable's non-Error rejection in an Error before calling next", async () => {
+      const thenable = thenOnly((_onFulfilled, onRejected) => onRejected("str-reason"));
+      const handler = catchAsync(() => thenable);
+
+      const result: unknown = handler(mockReq as Request, mockRes as Response, mockNext);
+
+      expect(result).toBeInstanceOf(Promise);
+      expect((result as Promise<unknown>).constructor).toBe(Promise);
+      await expect(result).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      const forwarded = mockNext.mock.calls[0][0];
+      expect(forwarded).toBeInstanceOf(Error);
+      expect(forwarded).not.toBeInstanceOf(TypeError);
+      expect((forwarded as Error).message).toBe("Non-Error thrown/rejected: str-reason");
+    });
+
+    it("forwards an error thrown synchronously by a thenable's then to next and still returns a native Promise", async () => {
+      const thrown = new Error("then threw");
+      const thenable = thenOnly(() => {
+        throw thrown;
+      });
+      const handler = catchAsync(() => thenable);
+
+      const result: unknown = handler(mockReq as Request, mockRes as Response, mockNext);
+
+      expect(result).toBeInstanceOf(Promise);
+      expect((result as Promise<unknown>).constructor).toBe(Promise);
+      await expect(result).resolves.toBeUndefined();
+      expect(result).not.toBe(thenable);
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      expect(mockNext.mock.calls[0][0]).toBe(thrown);
+      expect(mockNext.mock.calls[0][0]).not.toBeInstanceOf(TypeError);
+    });
+
+    it("adopts a non-native thenable that has catch through its then, never calling its own catch", async () => {
+      class CustomThenable {
+        readonly thenCalls: unknown[][] = [];
+        readonly catch = jest.fn();
+
+        then(
+          onFulfilled?: (value: string) => unknown,
+          onRejected?: (reason: unknown) => unknown
+        ): Promise<unknown> {
+          this.thenCalls.push([onFulfilled, onRejected]);
+          return Promise.resolve("value").then(onFulfilled, onRejected);
+        }
+      }
+      const thenable = new CustomThenable();
+      expect(thenable).not.toBeInstanceOf(Promise);
+      const handler = catchAsync(() => thenable);
+
+      const result: unknown = handler(mockReq as Request, mockRes as Response, mockNext);
+
+      expect(result).toBeInstanceOf(Promise);
+      expect((result as Promise<unknown>).constructor).toBe(Promise);
+      expect(result).not.toBe(thenable);
+      await expect(result).resolves.toBe("value");
+      expect(thenable.thenCalls).toHaveLength(1);
+      expect(thenable.catch).not.toHaveBeenCalled();
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it("forwards a then-only thenable's rejection from a 4-parameter error handler to next", async () => {
+      const failure = new Error("error handler thenable boom");
+      const incoming = new Error("incoming");
+      const thenable = thenOnly((_onFulfilled, onRejected) => onRejected(failure));
+      const handler = catchAsync(
+        (_err: Error, _req: Request, _res: Response, _next: NextFunction) => thenable
+      );
+      expect(handler.length).toBe(4);
+
+      const result: unknown = handler(
+        incoming,
+        mockReq as Request,
+        mockRes as Response,
+        mockNext
+      );
+
+      expect(result).toBeInstanceOf(Promise);
+      expect((result as Promise<unknown>).constructor).toBe(Promise);
+      await expect(result).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      expect(mockNext.mock.calls[0][0]).toBe(failure);
+      expect(mockNext.mock.calls[0][0]).not.toBe(incoming);
+    });
+
+    it("re-wraps a Promise subclass instance into a native Promise and still forwards its rejection once", async () => {
+      // The one observable difference of adoption: `Promise.resolve` returns a
+      // native promise unchanged, but re-wraps a subclass instance.
+      class SubPromise<T> extends Promise<T> {}
+
+      const resolving = catchAsync(() => SubPromise.resolve("v"));
+      const resolved: unknown = resolving(mockReq as Request, mockRes as Response, mockNext);
+
+      expect(resolved).toBeInstanceOf(Promise);
+      expect((resolved as Promise<unknown>).constructor).toBe(Promise);
+      expect(resolved).not.toBeInstanceOf(SubPromise);
+      await expect(resolved).resolves.toBe("v");
+      expect(mockNext).not.toHaveBeenCalled();
+
+      const err = new Error("sub boom");
+      const rejecting = catchAsync(() => SubPromise.reject(err));
+      const rejected: unknown = rejecting(mockReq as Request, mockRes as Response, mockNext);
+
+      await expect(rejected).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      expect(mockNext.mock.calls[0][0]).toBe(err);
+    });
+  });
 });
