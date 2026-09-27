@@ -235,4 +235,73 @@ describe("errorMiddleware integration (supertest + real express)", () => {
       expect(response.body.message).toBe("leak me");
     });
   });
+
+  describe("status-only auth errors (Express err.status convention)", () => {
+    // Mirrors express-jwt's `src/errors/UnauthorizedError.ts`: `status = 401`,
+    // a string `code`, and no `statusCode`.
+    class UnauthorizedError extends Error {
+      readonly status: number;
+      readonly inner: { message: string };
+      readonly code: string;
+      constructor(code: string, error: { message: string }) {
+        super(error.message);
+        Object.setPrototypeOf(this, UnauthorizedError.prototype);
+        this.code = code;
+        this.status = 401;
+        this.name = "UnauthorizedError";
+        this.inner = error;
+      }
+    }
+
+    // Mirrors passport's `lib/errors/authenticationerror.js`: a function
+    // constructor (not a class) whose prototype inherits from Error.prototype.
+    function AuthenticationError(
+      this: { name: string; message: string; status: number },
+      message: string,
+      status?: number
+    ) {
+      Error.captureStackTrace(this, AuthenticationError);
+      this.name = "AuthenticationError";
+      this.message = message;
+      this.status = status || 401;
+    }
+    Object.setPrototypeOf(AuthenticationError.prototype, Error.prototype);
+    const PassportAuthenticationError = AuthenticationError as unknown as new (
+      message: string,
+      status?: number
+    ) => Error & { status: number };
+
+    it("answers an express-jwt-shaped UnauthorizedError with 401 JSON", async () => {
+      const app = buildApp(
+        () =>
+          new UnauthorizedError("credentials_required", {
+            message: "No authorization token was found",
+          })
+      );
+      const response = await request(app).get("/throw");
+      expect(response.status).toBe(401);
+      expect(response.headers["content-type"]).toMatch(/application\/json/);
+      expect(response.body).toMatchObject({
+        success: false,
+        message: "No authorization token was found",
+        statusCode: 401,
+        statusText: "Unauthorized",
+      });
+      expect(response.status).not.toBe(500);
+    });
+
+    it("answers a passport-shaped AuthenticationError with 401 JSON", async () => {
+      const app = buildApp(() => new PassportAuthenticationError("Unauthorized"));
+      const response = await request(app).get("/throw");
+      expect(response.status).toBe(401);
+      expect(response.headers["content-type"]).toMatch(/application\/json/);
+      expect(response.body).toMatchObject({
+        success: false,
+        message: "Unauthorized",
+        statusCode: 401,
+        statusText: "Unauthorized",
+      });
+      expect(response.status).not.toBe(500);
+    });
+  });
 });

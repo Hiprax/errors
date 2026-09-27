@@ -609,4 +609,193 @@ describe("handleCommonErrors", () => {
       expect(mockRes.body.success).toBe(false);
     });
   });
+
+  describe("default branch status resolution (Express err.status convention)", () => {
+    // Express sets the response status from `err.status` (or `err.statusCode`).
+    // Several widely used libraries only set `status`. The default branch must
+    // honor a numeric `status` when there is no numeric `statusCode`, while a
+    // numeric `statusCode` keeps precedence exactly as before.
+
+    // Mirrors express-jwt's `src/errors/UnauthorizedError.ts`: `status = 401`,
+    // a string `code`, and no `statusCode`.
+    class UnauthorizedError extends Error {
+      readonly status: number;
+      readonly inner: { message: string };
+      readonly code: string;
+      constructor(code: string, error: { message: string }) {
+        super(error.message);
+        Object.setPrototypeOf(this, UnauthorizedError.prototype);
+        this.code = code;
+        this.status = 401;
+        this.name = "UnauthorizedError";
+        this.inner = error;
+      }
+    }
+
+    // Mirrors passport's `lib/errors/authenticationerror.js`: a function
+    // constructor (not a class) whose prototype inherits from Error.prototype.
+    function AuthenticationError(
+      this: { name: string; message: string; status: number },
+      message: string,
+      status?: number
+    ) {
+      Error.captureStackTrace(this, AuthenticationError);
+      this.name = "AuthenticationError";
+      this.message = message;
+      this.status = status || 401;
+    }
+    Object.setPrototypeOf(AuthenticationError.prototype, Error.prototype);
+    const PassportAuthenticationError = AuthenticationError as unknown as new (
+      message: string,
+      status?: number
+    ) => Error & { status: number };
+
+    it("keeps the 401 of an express-jwt-shaped UnauthorizedError (status only)", () => {
+      const input = new UnauthorizedError("credentials_required", {
+        message: "No authorization token was found",
+      });
+      expect(input).toBeInstanceOf(Error);
+      expect("statusCode" in input).toBe(false);
+
+      const err = handleCommonErrors(input);
+      expect(err.statusCode).toBe(401);
+      expect(err.statusText).toBe("Unauthorized");
+      expect(err.message).toBe("No authorization token was found");
+      expect(err.cause).toBe(input);
+      expect(err.statusCode).not.toBe(500);
+    });
+
+    it("keeps the 401 of a passport-shaped AuthenticationError (function constructor)", () => {
+      const input = new PassportAuthenticationError("Unauthorized");
+      expect(input).toBeInstanceOf(Error);
+      expect(input.status).toBe(401);
+      expect("statusCode" in input).toBe(false);
+
+      const err = handleCommonErrors(input);
+      expect(err.statusCode).toBe(401);
+      expect(err.statusText).toBe("Unauthorized");
+      expect(err.message).toBe("Unauthorized");
+      expect(err.cause).toBe(input);
+      expect(err.statusCode).not.toBe(500);
+    });
+
+    it.each([
+      [403, "Forbidden"],
+      [404, "Not Found"],
+      [429, "Too Many Requests"],
+      [503, "Service Unavailable"],
+    ])("keeps a numeric status-only %i with statusText %s", (status, statusText) => {
+      const input = { message: "status only", status };
+      const err = handleCommonErrors(input);
+      expect(err.statusCode).toBe(status);
+      expect(err.statusText).toBe(statusText);
+      expect(err.message).toBe("status only");
+      expect(err.cause).toBe(input);
+      expect(err.statusCode).not.toBe(500);
+    });
+
+    it("gives a numeric statusCode precedence over status (409 over 400)", () => {
+      const err = handleCommonErrors({ message: "m", statusCode: 409, status: 400 });
+      expect(err.statusCode).toBe(409);
+      expect(err.statusText).toBe("Conflict");
+      expect(err.statusCode).not.toBe(400);
+    });
+
+    it("falls back to a numeric status when statusCode is not a number", () => {
+      const input = { message: "m", statusCode: "bad", status: 404 };
+      const err = handleCommonErrors(input);
+      expect(err.statusCode).toBe(404);
+      expect(err.statusText).toBe("Not Found");
+      expect(err.message).toBe("m");
+      expect(err.cause).toBe(input);
+      expect(err.statusCode).not.toBe(500);
+    });
+
+    it("ignores a string status (\"401\") and answers 500", () => {
+      const err = handleCommonErrors({ message: "m", status: "401" });
+      expect(err.statusCode).toBe(500);
+      expect(err.statusText).toBe("Internal Server Error");
+      expect(err.message).toBe("m");
+      expect(err.statusCode).not.toBe(401);
+    });
+
+    it.each([299, 700])(
+      "normalizes a numeric status %i outside the error-code table to 500",
+      (status) => {
+        const err = handleCommonErrors({ message: "m", status });
+        expect(err.statusCode).toBe(500);
+        expect(err.statusText).toBe("Internal Server Error");
+        expect(err.message).toBe("m");
+        expect(err.statusCode).not.toBe(status);
+      }
+    );
+
+    it("does not read status in a named branch (CastError with status 404 stays 400)", () => {
+      const err = handleCommonErrors({ name: "CastError", path: "id", status: 404 });
+      expect(err.statusCode).toBe(400);
+      expect(err.message).toBe("Resource not found. Invalid id");
+      expect(err.statusCode).not.toBe(404);
+    });
+
+    it("keeps the upstream status of an Octokit-shaped HttpError (deliberate reach)", () => {
+      // Octokit's RequestError sets `name = "HttpError"` and a numeric upstream
+      // `status`, with no `statusCode`. Passing it through matches Express's
+      // default handler and this library's pass-through of numeric statusCode
+      // and AxiosError upstream statuses.
+      const input = Object.assign(new Error("Bad credentials"), {
+        name: "HttpError",
+        status: 401,
+      });
+      const err = handleCommonErrors(input);
+      expect(err.statusCode).toBe(401);
+      expect(err.statusText).toBe("Unauthorized");
+      expect(err.message).toBe("Bad credentials");
+      expect(err.cause).toBe(input);
+      expect(err.statusCode).not.toBe(500);
+    });
+
+    it("keeps today's 500 for { statusCode: 200, status: 404 } (numeric statusCode wins, then normalizes)", () => {
+      // finalhandler would answer 404 here; this library keeps its historical
+      // result on purpose: a numeric statusCode always wins, and ErrorHandler
+      // then normalizes the non-error 200 to 500.
+      const err = handleCommonErrors({ message: "m", statusCode: 200, status: 404 });
+      expect(err.statusCode).toBe(500);
+      expect(err.statusText).toBe("Internal Server Error");
+      expect(err.statusCode).not.toBe(404);
+    });
+
+    it("never reads status when statusCode is numeric (throwing getter is not invoked)", () => {
+      let statusReads = 0;
+      const input = {
+        message: "m",
+        statusCode: 404,
+        get status(): number {
+          statusReads += 1;
+          throw new Error("status getter boom");
+        },
+      };
+      const err = handleCommonErrors(input);
+      expect(err.statusCode).toBe(404);
+      expect(err.message).toBe("m");
+      expect(err.cause).toBe(input);
+      expect(statusReads).toBe(0);
+    });
+
+    it("treats a throwing status getter as no status (500, message kept, no throw)", () => {
+      const input = Object.defineProperty(new Error("x"), "status", {
+        get(): number {
+          throw new Error("status getter boom");
+        },
+      });
+      let err: ReturnType<typeof handleCommonErrors> | undefined;
+      expect(() => {
+        err = handleCommonErrors(input);
+      }).not.toThrow();
+      expect(err?.statusCode).toBe(500);
+      expect(err?.statusText).toBe("Internal Server Error");
+      expect(err?.message).toBe("x");
+      expect(err?.message).not.toBe("Unexpected error occurred");
+      expect(err?.cause).toBe(input);
+    });
+  });
 });

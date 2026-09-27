@@ -582,4 +582,87 @@ describe("errorMiddleware", () => {
       });
     });
   });
+
+  describe("status-only errors (Express err.status convention)", () => {
+    it("answers a status-only 401 error with 401 and keeps its message", () => {
+      const res = createRes();
+      const err = Object.assign(new Error("No authorization token was found"), {
+        status: 401,
+      });
+      errorMiddleware(err, req, res, next);
+      expect((res as any).code).toBe(401);
+      expect((res as any).body.success).toBe(false);
+      expect((res as any).body.statusCode).toBe(401);
+      expect((res as any).body.statusText).toBe("Unauthorized");
+      expect((res as any).body.message).toBe("No authorization token was found");
+      expect((res as any).code).not.toBe(500);
+    });
+
+    it("lets the err.code switch win over status (401 + EBADCSRFTOKEN → 403)", () => {
+      const res = createRes();
+      const err = Object.assign(new Error("csrf"), {
+        status: 401,
+        code: "EBADCSRFTOKEN",
+      });
+      errorMiddleware(err, req, res, next);
+      expect((res as any).code).toBe(403);
+      expect((res as any).body.message).toBe("Invalid CSRF token");
+      expect((res as any).code).not.toBe(401);
+    });
+
+    it("redacts a status-only 503 to its status text with exposeServerErrors: false in production", () => {
+      const originalEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = "production";
+      try {
+        const mw = createErrorMiddleware({ exposeServerErrors: false });
+        const res = createRes();
+        const err = Object.assign(new Error("maintenance window db-7"), {
+          status: 503,
+        });
+        mw(err, req, res, next);
+        expect((res as any).code).toBe(503);
+        expect((res as any).body.statusCode).toBe(503);
+        expect((res as any).body.message).toBe("Service Unavailable");
+        expect((res as any).body.message).not.toBe("maintenance window db-7");
+        expect((res as any).body.stack).toBeUndefined();
+      } finally {
+        process.env.NODE_ENV = originalEnv;
+      }
+    });
+
+    it("does not redact a status-only 4xx with exposeServerErrors: false in production (4xx are never redacted)", () => {
+      // Before the status fallback this error resolved to 500, so opt-in
+      // redaction replaced its message. Now it resolves to 401, and client
+      // errors are never redacted, exactly like an error with statusCode 401.
+      const originalEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = "production";
+      try {
+        const mw = createErrorMiddleware({ exposeServerErrors: false });
+        const res = createRes();
+        const err = Object.assign(new Error("Bad credentials"), { status: 401 });
+        mw(err, req, res, next);
+        expect((res as any).code).toBe(401);
+        expect((res as any).body.statusText).toBe("Unauthorized");
+        expect((res as any).body.message).toBe("Bad credentials");
+        expect((res as any).body.message).not.toBe("Internal Server Error");
+        expect((res as any).body.stack).toBeUndefined();
+      } finally {
+        process.env.NODE_ENV = originalEnv;
+      }
+    });
+
+    it("answers 500 with the error's own message when the status getter throws", () => {
+      const res = createRes();
+      const err = Object.defineProperty(new Error("x"), "status", {
+        get(): number {
+          throw new Error("status getter boom");
+        },
+      });
+      expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
+      expect((res as any).code).toBe(500);
+      expect((res as any).body.statusText).toBe("Internal Server Error");
+      expect((res as any).body.message).toBe("x");
+      expect((res as any).body.message).not.toBe("Unexpected error occurred");
+    });
+  });
 });

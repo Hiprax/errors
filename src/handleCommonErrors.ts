@@ -2,8 +2,26 @@ import ErrorHandler from "./ErrorHandler";
 import errorCodes from "./errorCodes";
 
 /**
+ * Express's convention: an error's HTTP status comes from `err.status` or
+ * `err.statusCode`. Used only when `statusCode` is not a number. A throwing
+ * accessor counts as "no status" so a hostile error keeps the generic 500.
+ */
+function statusFallback(err: { status?: unknown }): number {
+  try {
+    const status = err.status;
+    return typeof status === "number" ? status : 500;
+  } catch {
+    return 500;
+  }
+}
+
+/**
  * Handles common error scenarios and maps them to appropriate `ErrorHandler` instances.
  * This function ensures consistent formatting for different error types.
+ *
+ * Errors without a recognized `name` keep their own status: a numeric
+ * `statusCode` if present, otherwise a numeric `status`, otherwise 500.
+ * Codes outside the known 4xx/5xx table are normalized to 500 by `ErrorHandler`.
  *
  * @param {any} err - The original error object.
  * @returns {ErrorHandler} - A standardized error object.
@@ -140,11 +158,18 @@ export const handleCommonErrors = (err: any): ErrorHandler => {
       // `cause` lets structured loggers walk back to the original error shape
       // (e.g. unrecognized library errors that pass `statusCode`/`message`
       // through but still carry useful auxiliary fields on the original).
+      //
+      // Status follows Express's `err.status` / `err.statusCode` convention.
+      // A numeric `statusCode` keeps precedence (and `status` is then never
+      // read), so every error that carried one resolves exactly as before.
+      // Otherwise a numeric `status` is used, which is what express-jwt's
+      // `UnauthorizedError` (401) and passport's `AuthenticationError`
+      // (401 by default) set.
       return new ErrorHandler(
         typeof err.message === "string" && err.message.length
           ? err.message
           : "Unhandled server error",
-        typeof err.statusCode === "number" ? err.statusCode : 500,
+        typeof err.statusCode === "number" ? err.statusCode : statusFallback(err),
         { cause: err }
       );
     }
