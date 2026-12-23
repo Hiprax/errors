@@ -1,3 +1,5 @@
+import { constants } from "node:buffer";
+import { runInNewContext } from "node:vm";
 import { handleCommonErrors, errorMiddleware } from "../src";
 
 describe("handleCommonErrors", () => {
@@ -428,11 +430,9 @@ describe("handleCommonErrors", () => {
       expect(err.cause).toBe(aggregate);
     });
 
-    it("falls back to empty string for sub-errors that throw on String coercion", () => {
+    it("leaves out sub-errors that throw on String coercion", () => {
       // Sub-error has no `message` property and every primitive-coercion
-      // hook throws. This exercises the catch in the AggregateError mapper
-      // that turns a String() failure into "" so the bad entry drops out
-      // instead of crashing the mapper.
+      // hook throws. The bad entry must drop out instead of crashing the mapper.
       const evil: Record<symbol | string, unknown> = {
         [Symbol.toPrimitive]() {
           throw new Error("hostile Symbol.toPrimitive");
@@ -450,7 +450,7 @@ describe("handleCommonErrors", () => {
       };
       const err = handleCommonErrors(aggregate);
       expect(err.statusCode).toBe(500);
-      // Hostile entry collapses to "" and is filtered; only the survivor remains.
+      // The hostile entry has no text and is left out; only the survivor remains.
       expect(err.message).toBe("survivor");
     });
   });
@@ -474,9 +474,9 @@ describe("handleCommonErrors", () => {
       expect(err.message).toBe("Validation error");
     });
 
-    it("handles array-shaped errors with null elements via Object.values", () => {
-      // errors is passed as an array ([null]); Object.values([null]) yields
-      // [null] and the per-element guard prevents a TypeError.
+    it("handles array-shaped errors with null elements", () => {
+      // The entries of an array are listed like those of an object, and the
+      // per-element guard prevents a TypeError on the null one.
       const err = handleCommonErrors({
         name: "ValidationError",
         errors: [null],
@@ -519,9 +519,8 @@ describe("handleCommonErrors", () => {
 
   describe("ValidationError null sub-entry through errorMiddleware (Task 1.3 cross-file)", () => {
     it("produces 400 not 500 when ValidationError has a null sub-entry", () => {
-      // Before the guard, handleCommonErrors threw TypeError on a null sub-entry;
-      // errorMiddleware's try/catch caught it and downgraded the status to 500.
-      // After the guard, the same input produces the correct 400.
+      // handleCommonErrors once threw a TypeError on a null sub-entry, and the
+      // client got a 500. The same input must produce a 400.
       const mockRes: any = {
         headersSent: false,
         code: undefined,
@@ -544,9 +543,8 @@ describe("handleCommonErrors", () => {
 
   describe("CastError hostile path guard (Phase 3 Task 3.2)", () => {
     it("returns 400 (not 500) when err.path coercion throws", () => {
-      // Before the guard, a throwing toString()/[Symbol.toPrimitive] on err.path
-      // would escape handleCommonErrors entirely; errorMiddleware's outer catch
-      // would then produce a 500. After the guard the mapper always returns 400.
+      // A throwing toString()/[Symbol.toPrimitive] on err.path once escaped
+      // handleCommonErrors, and the client got a 500. It must stay a 400.
       const hostile = {
         name: "CastError",
         path: {
@@ -796,6 +794,201 @@ describe("handleCommonErrors", () => {
       expect(err?.message).toBe("x");
       expect(err?.message).not.toBe("Unexpected error occurred");
       expect(err?.cause).toBe(input);
+    });
+  });
+
+  /** `base` with a throwing getter for each key. */
+  function hostile<T extends object>(base: T, ...keys: PropertyKey[]): T {
+    for (const key of keys) {
+      Object.defineProperty(base, key, {
+        enumerable: true,
+        get(): never {
+          throw new Error("hostile getter");
+        },
+      });
+    }
+    return base;
+  }
+
+  /** A Proxy that throws on every operation. */
+  function revoked<T extends object>(target: T): T {
+    const { proxy, revoke } = Proxy.revocable(target, {});
+    revoke();
+    return proxy;
+  }
+
+  /**
+   * Maps `error` and compares the whole answer. `cause` is compared as a
+   * boolean: printing a revoked Proxy throws, and some texts here are huge.
+   */
+  function expectAnswer(error: object, statusCode: number, message: string): void {
+    const mapped = handleCommonErrors(error);
+    expect({
+      statusCode: mapped.statusCode,
+      message: mapped.message,
+      causeIsTheOriginal: mapped.cause === error,
+    }).toEqual({ statusCode, message, causeIsTheOriginal: true });
+  }
+
+  type Row = [title: string, make: () => object, statusCode: number, message: string];
+
+  const throwingText = {
+    toString(): never {
+      throw new Error("hostile toString");
+    },
+  };
+
+  describe("contains hostile accessors", () => {
+    const AXIOS_FALLBACK = "Error communicating with an external service";
+    const NO_PATH = "Resource not found. Invalid unknown";
+
+    it.each<Row>([
+      ["statusCode is kept when message throws",
+        () => hostile({ statusCode: 404 }, "message"), 404, "Unhandled server error"],
+      ["status is used when statusCode throws",
+        () => hostile({ message: "m", status: 403 }, "statusCode"), 403, "m"],
+      ["message is kept when statusCode and status throw",
+        () => hostile({ message: "m" }, "statusCode", "status"), 500, "m"],
+
+      ["ValidationError: errors throws",
+        () => hostile({ name: "ValidationError" }, "errors"), 400, "Validation error"],
+      ["ValidationError: errors is a revoked Proxy",
+        () => ({ name: "ValidationError", errors: revoked({}) }), 400, "Validation error"],
+      ["ValidationError: one entry throws, the other is kept",
+        () => ({ name: "ValidationError", errors: hostile({ b: { message: "ok" } }, "a") }), 400, "ok"],
+      ["ValidationError: one entry's message throws, the other is kept",
+        () => ({ name: "ValidationError", errors: { a: hostile({}, "message"), b: { message: "ok" } } }), 400, "ok"],
+      ["ValidationError: errors is a string",
+        () => ({ name: "ValidationError", errors: "abc" }), 400, "Validation error"],
+
+      ["ZodError: issues throws",
+        () => hostile({ name: "ZodError" }, "issues"), 400, "Validation error"],
+      ["ZodError: issues is a revoked Proxy",
+        () => ({ name: "ZodError", issues: revoked([]) }), 400, "Validation error"],
+      ["ZodError: one issue's message throws, the other is kept",
+        () => ({ name: "ZodError", issues: [hostile({}, "message"), { message: "ok" }] }), 400, "ok"],
+
+      ["AggregateError: entries without any readable text are left out",
+        () => ({ name: "AggregateError", errors: [hostile({ ...throwingText }, "message"), revoked({}), "x"] }), 500, "x"],
+      ["AggregateError: an element that cannot be read is left out, not printed as undefined",
+        () => ({ name: "AggregateError", errors: hostile([null, "x"], 0) }), 500, "x"],
+
+      ["AxiosError: response throws",
+        () => hostile({ name: "AxiosError", message: "m" }, "response"), 502, AXIOS_FALLBACK],
+      ["AxiosError: response.status throws",
+        () => ({ name: "AxiosError", message: "m", response: hostile({}, "status") }), 502, AXIOS_FALLBACK],
+      ["AxiosError: response.statusText throws, status and message are kept",
+        () => ({ name: "AxiosError", message: "m", response: hostile({ status: 404 }, "statusText") }), 404, "m"],
+      ["AxiosError: message throws, the upstream status is kept",
+        () => hostile({ name: "AxiosError", response: { status: 404, statusText: "Not Found" } }, "message"),
+        404, `${AXIOS_FALLBACK} (Not Found)`],
+
+      ["CastError: path cannot be converted to text",
+        () => ({ name: "CastError", path: throwingText }), 400, NO_PATH],
+      ["CastError: path throws", () => hostile({ name: "CastError" }, "path"), 400, NO_PATH],
+      ["CastError: path is missing", () => ({ name: "CastError" }), 400, NO_PATH],
+      ["CastError: path is null", () => ({ name: "CastError", path: null }), 400, NO_PATH],
+      ["CastError: path is empty", () => ({ name: "CastError", path: "" }), 400, NO_PATH],
+
+      ["name throws", () => hostile({ message: "m", statusCode: 404 }, "name"), 500, "Unexpected error occurred"],
+      ["the error is a revoked Proxy", () => revoked({}), 500, "Unexpected error occurred"],
+    ])("%s", (_title, make, statusCode, message) => {
+      expectAnswer(make(), statusCode, message);
+    });
+  });
+
+  describe("reads lists and callable values the way it always has", () => {
+    /** An array that also carries a named property, like a regular expression match. */
+    const withNamedProperty = () =>
+      Object.assign([{ message: "i" }], { extra: { message: "named" } });
+    const withHiddenElement = () =>
+      Object.defineProperty([], 0, { value: { message: "hidden" }, enumerable: false });
+    const callable = (properties: object) => Object.assign(() => undefined, properties);
+
+    it.each<Row>([
+      ["ZodError: a named property of the list is not an issue",
+        () => ({ name: "ZodError", issues: withNamedProperty() }), 400, "i"],
+      ["AggregateError: a named property of the list is not an error",
+        () => ({ name: "AggregateError", errors: withNamedProperty() }), 500, "i"],
+      ["ZodError: a non-enumerable element counts",
+        () => ({ name: "ZodError", issues: withHiddenElement() }), 400, "hidden"],
+      ["AggregateError: a non-enumerable element counts",
+        () => ({ name: "AggregateError", errors: withHiddenElement() }), 500, "hidden"],
+      ["AggregateError: a hole is not an error",
+        () => ({ name: "AggregateError", errors: Object.assign([], { 1: "x" }) }), 500, "x"],
+      ["AggregateError: an explicit undefined is one",
+        () => ({ name: "AggregateError", errors: [undefined, "x"] }), 500, "undefined; x"],
+      ["ZodError: an array-like object is not a list",
+        () => ({ name: "ZodError", issues: { 0: { message: "x" }, length: 1 } }), 400, "Validation error"],
+      ["AggregateError: an array-like object is not a list",
+        () => ({ name: "AggregateError", errors: { 0: "x", length: 1 } }), 500, "Multiple errors occurred"],
+      ["ValidationError: a callable entry is not an error",
+        () => ({ name: "ValidationError", errors: { a: callable({ message: "hidden" }) } }), 400, "Validation error"],
+      ["AggregateError: a callable entry is printed, its message is not used",
+        () => ({ name: "AggregateError", errors: [callable({ message: "hidden", toString: () => "job" })] }), 500, "job"],
+      ["ValidationError: errors may be callable",
+        () => ({ name: "ValidationError", errors: callable({ a: { message: "A" } }) }), 400, "A"],
+      ["AxiosError: response may be callable",
+        () => ({ name: "AxiosError", message: "m", response: callable({ status: 404 }) }), 404, "m"],
+    ])("%s", (_title, make, statusCode, message) => {
+      expectAnswer(make(), statusCode, message);
+    });
+  });
+
+  describe("text longer than a string can be", () => {
+    const longest = "x".repeat(constants.MAX_STRING_LENGTH);
+
+    it.each<Row>([
+      ["CastError: path", () => ({ name: "CastError", path: longest }), 500, "Unexpected error occurred"],
+      ["ZodError: joined issues",
+        () => ({ name: "ZodError", issues: [{ message: longest }, { message: "x" }] }),
+        500, "Unexpected error occurred"],
+      ["AxiosError: message and status text",
+        () => ({ name: "AxiosError", message: longest, response: { status: 404, statusText: "Not Found" } }),
+        500, "Unexpected error occurred"],
+    ])("answers a generic 500 instead of throwing (%s)", (_title, make, statusCode, message) => {
+      expectAnswer(make(), statusCode, message);
+    });
+  });
+
+  describe("a list whose length is not that of a real array", () => {
+    /** Stops a synchronous endless loop, which Jest's own timeout cannot do. */
+    function withHangGuard(run: () => void): void {
+      runInNewContext("run()", { run }, { timeout: 10_000 });
+    }
+
+    function claiming(length: unknown): object {
+      return new Proxy([{ message: "x" }], {
+        get: (target, key) => (key === "length" ? length : Reflect.get(target, key)),
+      });
+    }
+
+    it.each([Infinity, 2 ** 32])("is treated as empty when no array can be that long (%d)", (length) => {
+      withHangGuard(() => {
+        expectAnswer({ name: "ZodError", issues: claiming(length) }, 400, "Validation error");
+        expectAnswer({ name: "AggregateError", errors: claiming(length) }, 500, "Multiple errors occurred");
+      });
+    });
+
+    it("is rounded down when it is a fraction", () => {
+      const issues = new Proxy([{ message: "first" }, { message: "second" }], {
+        get: (target, key) => (key === "length" ? 1.5 : Reflect.get(target, key)),
+      });
+      expectAnswer({ name: "ZodError", issues }, 400, "first");
+    });
+
+    it("is converted to a number only once", () => {
+      let conversions = 0;
+      const length = {
+        valueOf(): number {
+          conversions += 1;
+          return conversions === 1 ? 1 : Infinity;
+        },
+      };
+      withHangGuard(() => {
+        expectAnswer({ name: "ZodError", issues: claiming(length) }, 400, "x");
+      });
+      expect(conversions).toBe(1);
     });
   });
 });

@@ -198,16 +198,9 @@ export function createErrorMiddleware(
   const exposeServerErrors = options.exposeServerErrors ?? true;
 
   const middleware: ErrorRequestHandler = (err, req, res, _next) => {
-    // Normalize to our ErrorHandler using common mappers. If the mapper itself
-    // throws (e.g. a hostile error whose `.message` getter throws while the
-    // mapper inspects it), fall back to a generic 500 so the middleware can
-    // still produce a response.
-    let error: ErrorHandler;
-    try {
-      error = handleCommonErrors(err);
-    } catch {
-      error = new ErrorHandler("Unexpected error occurred", 500);
-    }
+    // Normalize to our ErrorHandler using common mappers. The mapper contains
+    // every hostile accessor itself and never throws.
+    let error = handleCommonErrors(err);
 
     // Read `err.code` exactly once. If the read itself throws (e.g. a hostile
     // error whose `code` getter throws, or a revoked Proxy), treat the error as

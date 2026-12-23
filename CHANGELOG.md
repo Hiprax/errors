@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `handleCommonErrors` no longer throws. **Response change:** an error with a throwing accessor or a revoked Proxy inside it now keeps the status and message that can be read, where `errorMiddleware` usually answered a generic 500. An error whose `name` cannot be read still gets the generic 500 (`src/handleCommonErrors.ts`, `src/errorMiddleware.ts`)
+- **Response change:** a `CastError` without a usable `path` now says "Invalid unknown" instead of "Invalid undefined", "Invalid null" or "Invalid" with nothing after it (`src/handleCommonErrors.ts`)
+
 ### Security
 
 - Cleared all 30 `npm audit` findings (3 critical, 1 high, 26 moderate), all in the development toolchain. The build output in `dist/` is byte-identical before and after this change (`package.json`, `package-lock.json`)

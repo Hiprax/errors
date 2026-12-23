@@ -1,17 +1,170 @@
 import ErrorHandler from "./ErrorHandler";
 import errorCodes from "./errorCodes";
 
-/**
- * Express's convention: an error's HTTP status comes from `err.status` or
- * `err.statusCode`. Used only when `statusCode` is not a number. A throwing
- * accessor counts as "no status" so a hostile error keeps the generic 500.
- */
-function statusFallback(err: { status?: unknown }): number {
+/** The longest array the language allows. */
+const MAX_ARRAY_LENGTH = 2 ** 32 - 1;
+
+/** Reads one property; a throwing accessor or a revoked Proxy reads as `undefined`. */
+function read(target: unknown, key: PropertyKey): unknown {
   try {
-    const status = err.status;
-    return typeof status === "number" ? status : 500;
+    return (target as Record<PropertyKey, unknown> | null | undefined)?.[key];
   } catch {
-    return 500;
+    return undefined;
+  }
+}
+
+/** The non-empty string at `key`, or `undefined`. */
+function readText(target: unknown, key: PropertyKey): string | undefined {
+  const value = read(target, key);
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function isObject(value: unknown): value is object {
+  return typeof value === "object" && value !== null;
+}
+
+/** `String(value)`, or `undefined` when the value has no string form. */
+function toText(value: unknown): string | undefined {
+  try {
+    return String(value);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The elements of an array, each read on its own. A hole or an element that
+ * cannot be read is left out; anything but an array is empty.
+ */
+function elementsOf(value: unknown): unknown[] {
+  const elements: unknown[] = [];
+  try {
+    if (!Array.isArray(value)) return elements;
+    // Converted once, because a Proxy can answer with anything. One that claims
+    // an impossible length would keep the loop below running forever.
+    const length = Math.trunc(value.length);
+    if (length > MAX_ARRAY_LENGTH) return elements;
+    for (let index = 0; index < length; index += 1) {
+      try {
+        if (index in value) elements.push(value[index]);
+      } catch {
+        // Costs only this element.
+      }
+    }
+  } catch {
+    // A revoked Proxy, or a `length` that cannot be read.
+  }
+  return elements;
+}
+
+/** The own enumerable values of an object, each read on its own. */
+function valuesOf(value: unknown): unknown[] {
+  // A string would be listed character by character.
+  if (typeof value === "string") return [];
+  try {
+    return Object.keys(value ?? {}).map((key) => read(value, key));
+  } catch {
+    return [];
+  }
+}
+
+/** The message of a validation entry (an error-like object). */
+function entryMessage(entry: unknown): string | undefined {
+  return isObject(entry) ? readText(entry, "message") : undefined;
+}
+
+/** Joins the non-empty parts; `undefined` when there are none. */
+function joinTexts(
+  parts: Array<string | undefined>,
+  separator: string
+): string | undefined {
+  return parts.filter(Boolean).join(separator) || undefined;
+}
+
+function mapAxiosFailure(err: object): ErrorHandler {
+  const fallback = "Error communicating with an external service";
+  const response = read(err, "response");
+  const status = read(response, "status");
+  // Only a known 4xx/5xx upstream status is passed through. `response.data` is
+  // deliberately not read, so upstream payloads cannot leak.
+  if (typeof status !== "number" || !errorCodes.has(status)) {
+    return new ErrorHandler(fallback, 502, { cause: err });
+  }
+  const message = readText(err, "message") ?? fallback;
+  const statusText = readText(response, "statusText");
+  return new ErrorHandler(
+    statusText ? `${message} (${statusText})` : message,
+    status,
+    { cause: err }
+  );
+}
+
+/**
+ * Keeps the error's own message and status. Both of Express's status properties
+ * count: a numeric `statusCode` wins (and `status` is then never read), otherwise
+ * a numeric `status`, otherwise 500. Express itself looks at `status` first.
+ */
+function keepOwnStatus(err: object): ErrorHandler {
+  const statusCode = read(err, "statusCode");
+  const status = typeof statusCode === "number" ? statusCode : read(err, "status");
+  return new ErrorHandler(
+    readText(err, "message") ?? "Unhandled server error",
+    typeof status === "number" ? status : 500,
+    { cause: err }
+  );
+}
+
+/** Picks the answer for a recognized `name`; other errors keep their own status. */
+function mapByName(err: object, name: unknown): ErrorHandler {
+  switch (name) {
+    case "CastError": {
+      const path = read(err, "path");
+      const field = path == null ? undefined : toText(path);
+      return new ErrorHandler(
+        `Resource not found. Invalid ${field || "unknown"}`,
+        400,
+        { cause: err }
+      );
+    }
+    case "ValidationError": {
+      const entries = valuesOf(read(err, "errors")).map(entryMessage);
+      return new ErrorHandler(joinTexts(entries, ", ") ?? "Validation error", 400, {
+        cause: err,
+      });
+    }
+    case "ZodError": {
+      const issues = elementsOf(read(err, "issues")).map(entryMessage);
+      return new ErrorHandler(joinTexts(issues, ", ") ?? "Validation error", 400, {
+        cause: err,
+      });
+    }
+    case "JsonWebTokenError":
+    case "TokenExpiredError":
+    case "NotBeforeError":
+      return new ErrorHandler(
+        "JSON Web Token is invalid or expired. Please try again",
+        401,
+        { cause: err }
+      );
+    case "AxiosError":
+      return mapAxiosFailure(err);
+    case "SyntaxError":
+      return new ErrorHandler("Malformed JSON or invalid syntax", 400, {
+        cause: err,
+      });
+    case "AggregateError": {
+      const reasons = elementsOf(read(err, "errors")).map((reason) => {
+        const own = isObject(reason) ? read(reason, "message") : undefined;
+        return typeof own === "string" ? own : toText(reason);
+      });
+      return new ErrorHandler(
+        joinTexts(reasons, "; ") ?? "Multiple errors occurred",
+        500,
+        { cause: err }
+      );
+    }
+    default:
+      return keepOwnStatus(err);
   }
 }
 
@@ -23,155 +176,23 @@ function statusFallback(err: { status?: unknown }): number {
  * `statusCode` if present, otherwise a numeric `status`, otherwise 500.
  * Codes outside the known 4xx/5xx table are normalized to 500 by `ErrorHandler`.
  *
+ * Never throws: a property that cannot be read counts as missing. An error gets
+ * a generic 500 if its `name` cannot be read, or if the message would be longer
+ * than a string can be.
+ *
  * @param {any} err - The original error object.
  * @returns {ErrorHandler} - A standardized error object.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Mapper accepts arbitrary error shapes from third-party libraries (Mongoose, Axios, Zod, JWT, etc.).
 export const handleCommonErrors = (err: any): ErrorHandler => {
-  if (!err || typeof err !== "object") {
+  if (!isObject(err)) {
     return new ErrorHandler("Unexpected error occurred", 500);
   }
 
-  switch (err.name) {
-    case "CastError": {
-      // Guard the coercion: err.path may be a hostile object whose toString()
-      // or [Symbol.toPrimitive] throws. Without the guard, the exception would
-      // escape handleCommonErrors and be caught by errorMiddleware's outer
-      // try/catch, which downgrades the intended 400 to a generic 500.
-      let pathStr: string;
-      try {
-        pathStr = String(err.path);
-      } catch {
-        pathStr = "unknown";
-      }
-      return new ErrorHandler(
-        `Resource not found. Invalid ${pathStr}`,
-        400,
-        { cause: err }
-      );
-    }
-    case "ValidationError": {
-      const message = Object.values(err.errors || {})
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Mongoose ValidationError sub-error shapes vary.
-        .map((value: any) =>
-          value && typeof value === "object" && typeof value.message === "string"
-            ? value.message
-            : ""
-        )
-        .filter((m: string) => m.length > 0)
-        .join(", ");
-      return new ErrorHandler(message || "Validation error", 400, { cause: err });
-    }
-    case "JsonWebTokenError":
-    case "TokenExpiredError":
-    case "NotBeforeError":
-      return new ErrorHandler(
-        "JSON Web Token is invalid or expired. Please try again",
-        401,
-        { cause: err }
-      );
-    case "AxiosError": {
-      // Pass through the upstream HTTP status when available so callers of
-      // *this* service see the real failure class (e.g. an upstream 404
-      // surfaces as 404 instead of an opaque 502). Only propagate codes that
-      // are valid HTTP error codes (i.e. present in `errorCodes`); anything
-      // else (success codes, missing response, exotic codes) falls back to
-      // the historical 502 "Bad gateway" behavior.
-      const upstreamStatus: unknown = err.response?.status;
-      if (
-        typeof upstreamStatus === "number" &&
-        errorCodes.has(upstreamStatus)
-      ) {
-        const baseMessage =
-          typeof err.message === "string" && err.message.length
-            ? err.message
-            : "Error communicating with an external service";
-        // Optionally enrich a generic Axios message with the upstream's
-        // statusText (e.g. "Not Found") so the response includes context
-        // beyond Axios's default "Request failed with status code 404"
-        // template. We deliberately do NOT include `response.data` to avoid
-        // leaking sensitive upstream payloads.
-        const upstreamStatusText =
-          typeof err.response?.statusText === "string" &&
-          err.response.statusText.length
-            ? err.response.statusText
-            : undefined;
-        const message = upstreamStatusText
-          ? `${baseMessage} (${upstreamStatusText})`
-          : baseMessage;
-        return new ErrorHandler(message, upstreamStatus, { cause: err });
-      }
-      return new ErrorHandler(
-        "Error communicating with an external service",
-        502,
-        { cause: err }
-      );
-    }
-    case "SyntaxError":
-      return new ErrorHandler("Malformed JSON or invalid syntax", 400, {
-        cause: err,
-      });
-    case "AggregateError": {
-      // `Promise.any` and similar APIs reject with an `AggregateError`. The
-      // useful information lives on `err.errors[]`; the top-level `err.message`
-      // is usually unhelpful (e.g. "All promises were rejected"). Join the
-      // sub-error messages so the underlying causes are surfaced. Forward the
-      // original `AggregateError` as `cause` so structured logging that walks
-      // the chain still has access to the full sub-error array.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- AggregateError sub-errors are typed as `unknown` after spec normalization; we accept arbitrary shapes.
-      const subErrors: any[] = Array.isArray(err.errors) ? err.errors : [];
-      const message =
-        subErrors
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any -- See above; sub-errors may be plain values.
-          .map((e: any) => {
-            if (e && typeof e === "object" && typeof e.message === "string") {
-              return e.message;
-            }
-            try {
-              return String(e);
-            } catch {
-              return "";
-            }
-          })
-          .filter((m: string) => m.length > 0)
-          .join("; ") || "Multiple errors occurred";
-      return new ErrorHandler(message, 500, { cause: err });
-    }
-    case "ZodError": {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Zod's issue type is not a dependency.
-      const issues: any[] = Array.isArray(err.issues) ? err.issues : [];
-      const message = issues
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- issue shapes vary.
-        .map((i: any) =>
-          i && typeof i === "object" && typeof i.message === "string" ? i.message : ""
-        )
-        .filter((m: string) => m.length > 0)
-        .join(", ");
-      return new ErrorHandler(message || "Validation error", 400, {
-        cause: err,
-      });
-    }
-    default: {
-      // Forward `cause` only when `err` is a non-primitive (object/Error). The
-      // top-of-function guard already returns early for null/undefined/primitive
-      // input, so by this point `err` is always a non-null object. Including
-      // `cause` lets structured loggers walk back to the original error shape
-      // (e.g. unrecognized library errors that pass `statusCode`/`message`
-      // through but still carry useful auxiliary fields on the original).
-      //
-      // Status follows Express's `err.status` / `err.statusCode` convention.
-      // A numeric `statusCode` keeps precedence (and `status` is then never
-      // read), so every error that carried one resolves exactly as before.
-      // Otherwise a numeric `status` is used, which is what express-jwt's
-      // `UnauthorizedError` (401) and passport's `AuthenticationError`
-      // (401 by default) set.
-      return new ErrorHandler(
-        typeof err.message === "string" && err.message.length
-          ? err.message
-          : "Unhandled server error",
-        typeof err.statusCode === "number" ? err.statusCode : statusFallback(err),
-        { cause: err }
-      );
-    }
+  try {
+    return mapByName(err, (err as { name?: unknown }).name);
+  } catch {
+    // The name cannot be read, or the text would be longer than a string can be.
+    return new ErrorHandler("Unexpected error occurred", 500, { cause: err });
   }
 };

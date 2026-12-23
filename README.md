@@ -130,12 +130,11 @@ Express error middleware. Register it as the **last** middleware in your app.
 
 **Hardening behavior.** The middleware is defensive against hostile or malformed errors:
 
-- If `err.message` or `err.stack` is backed by a getter that throws, the middleware substitutes a safe fallback string instead of crashing.
+- [`handleCommonErrors`](#handlecommonerrors) never throws. A value it cannot read (a getter that throws, or a revoked Proxy) counts as missing, and the rest of the error is still used. For example, an error with `statusCode` 404 whose `message` getter throws answers 404 with "Unhandled server error", and one without a numeric `statusCode` whose `status` getter throws answers 500 with its own message. An error object gets the generic 500 "Unexpected error occurred" only when its `name` cannot be read, or when the message would be longer than a JavaScript string can be.
+- If `err.stack` cannot be read, the `stack` field (outside production) says "Stack trace unavailable".
 - If the JSON payload fails to serialize (circular references, `BigInt`, functions, symbols, etc.), the middleware retries with a sanitizing replacer that strips/normalizes the offending values.
 - If JSON serialization fails even after sanitization, it falls back to a plain-text response (`text/plain`) using the resolved status text so the client always receives *some* response.
-- If the mapper itself throws while normalizing the error, the middleware degrades to a generic 500 rather than letting the throw escape.
 - If reading `err.code` throws (a `code` getter that throws, or a revoked Proxy passed as the error), the error is treated as having no code. If listing the duplicate-key fields from `err.keyValue` throws for a `11000` error (a throwing getter, or a revoked Proxy as `keyValue`), the field list reads `unknown` and the response is still the 400 duplicate-key error. Either way the client gets the JSON payload instead of Express's HTML error page, and with `res.headersSent` the original error is still passed to `next`.
-- If reading `err.status` throws, the error is treated as having no `status` (see the default row of [`handleCommonErrors`](#handlecommonerrors)), so it still answers 500 with its own message.
 
 ```ts
 app.use(errorMiddleware);
@@ -172,7 +171,7 @@ Maps common library/framework errors to `ErrorHandler` instances by `err.name`:
 
 | `err.name`           | Status                  | Behavior                                                                                                           |
 |----------------------|-------------------------|--------------------------------------------------------------------------------------------------------------------|
-| `CastError`          | 400                     | Includes `err.path` in message (Mongoose)                                                                          |
+| `CastError`          | 400                     | Includes `err.path` in message (Mongoose), or "unknown" when the path is missing, empty or cannot be read          |
 | `ValidationError`    | 400                     | Joins all `err.errors[*].message` (Mongoose)                                                                       |
 | `JsonWebTokenError`  | 401                     | Fixed JWT invalid/expired message                                                                                  |
 | `TokenExpiredError`  | 401                     | Fixed JWT invalid/expired message                                                                                  |
@@ -182,6 +181,8 @@ Maps common library/framework errors to `ErrorHandler` instances by `err.name`:
 | `AggregateError`     | 500                     | Joins `err.errors[*].message` with `; `; original `AggregateError` attached as `cause` for full chain traversal     |
 | `ZodError`           | 400                     | Joins `err.issues[*].message` (Zod)                                                                                |
 | _(default)_          | `err.statusCode`, else `err.status`, else 500 | Passes through `err.message` if present (otherwise "Unhandled server error"). Only a numeric value counts, and a code outside the known 4xx/5xx table becomes 500 |
+
+> **It never throws**, so it is safe to call on its own. A value it cannot read counts as missing, as described under [`errorMiddleware`](#errormiddleware). A thrown value that is not an object, such as a string or `null`, becomes a 500 "Unexpected error occurred".
 
 > **Status resolution for other errors.** For an error whose `name` is not in the table, a numeric `err.statusCode` wins, and `err.status` is then not read at all. Without one, a numeric `err.status` is used, following Express's own convention (the response status comes from `err.status` or `err.statusCode`). The precedence differs from Express's default error handler, which checks `err.status` first; here `statusCode` wins so that every error with a numeric `statusCode` resolves exactly as before. This is what makes express-jwt's `UnauthorizedError` (`status` 401) and passport's `AuthenticationError` (`status`, 401 by default), which set no `statusCode`, answer with that status instead of 500. HTTP-client SDK errors that carry the upstream status as a numeric `status`, such as Octokit's `RequestError` (whose `name` is `"HttpError"`), pass that status through too, just as `AxiosError` upstream statuses do. A non-numeric `status` (for example the string `"401"`), a code outside the table (for example 299), or a `status` getter that throws resolves to 500.
 

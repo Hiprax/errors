@@ -1,3 +1,4 @@
+import { constants } from "node:buffer";
 import type { Request, Response, NextFunction } from "express";
 import { errorMiddleware, createErrorMiddleware, ErrorHandler } from "../src";
 import type { ErrorPayload } from "../src";
@@ -224,9 +225,46 @@ describe("errorMiddleware", () => {
     });
     expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
     expect((res as any).code).toBe(500);
-    // Either the safe fallback message or the generic 500 message is acceptable.
-    expect(typeof (res as any).body.message).toBe("string");
+    expect((res as any).body.message).toBe("Unhandled server error");
     expect((res as any).body.success).toBe(false);
+  });
+
+  it("keeps a numeric statusCode when the message getter throws", () => {
+    const res = createRes();
+    const err = Object.defineProperty({ statusCode: 404 }, "message", {
+      get(): never {
+        throw new Error("hostile message getter");
+      },
+    });
+    expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
+    expect((res as any).code).toBe(404);
+    expect((res as any).body).toEqual({
+      success: false,
+      message: "Unhandled server error",
+      statusCode: 404,
+      statusText: "Not Found",
+    });
+    // The JSON path answered; the plain-text fallback was never reached.
+    expect((res as any).sentText).toBeUndefined();
+  });
+
+  it("answers the generic 500 as JSON when the message would be longer than a string can be", () => {
+    const res = createRes();
+    const nextSpy = jest.fn();
+    const err = { name: "CastError", path: "x".repeat(constants.MAX_STRING_LENGTH) };
+    expect(() =>
+      errorMiddleware(err, req, res, nextSpy as unknown as NextFunction)
+    ).not.toThrow();
+    expect((res as any).code).toBe(500);
+    expect((res as any).body).toEqual({
+      success: false,
+      message: "Unexpected error occurred",
+      statusCode: 500,
+      statusText: "Internal Server Error",
+    });
+    expect((res as any).sentText).toBeUndefined();
+    // Nothing was left for Express's own HTML error page.
+    expect(nextSpy).not.toHaveBeenCalled();
   });
 
   it("does not throw when err.stack getter throws", () => {
