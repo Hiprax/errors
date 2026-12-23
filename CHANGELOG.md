@@ -2,10 +2,12 @@
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-23
+
 ### Fixed
 
-- An error after `res.attachment()`, a preset `Content-Encoding`, `Content-Range`, `ETag` or `Last-Modified` no longer sends those headers with the JSON error, so it is not saved as a file, decoded as gzip or labelled with the original resource's validators. `Content-Range` stays on a 416, and the validators stay on 409, 412 and 428 (`src/errorMiddleware.ts`)
-- A `Trailer` header set before the error no longer hangs the request, and a `Transfer-Encoding` set before it is no longer sent together with a `Content-Length`, a combination clients can refuse to parse (`src/errorMiddleware.ts`)
+- An error after `res.attachment()` or a preset `Content-Disposition`, `Content-Encoding`, `Content-Range`, `ETag` or `Last-Modified` no longer sends those header values with the JSON error, so it is not saved as a file, decoded as gzip or labelled with the original resource's validators. `Content-Range` stays on a 416, and the validators stay on 409, 412 and 428 (`src/errorMiddleware.ts`)
+- A `Trailer` header set before the error no longer hangs the request, and a `Transfer-Encoding` set before it is now removed, so it is no longer sent together with a `Content-Length`, a combination clients can refuse to parse. **Response change:** if a compression middleware then compresses an error for which `Transfer-Encoding` had been set, the response is no longer chunked and ends when the connection closes, which Node 18 does only after its keep-alive timeout, 5 s by default (`src/errorMiddleware.ts`)
 - The reason phrase now matches the error status. **Response change:** a custom `res.statusMessage` set before `errorMiddleware` runs is no longer sent (`src/errorMiddleware.ts`)
 
 ### Security
@@ -338,3 +340,6 @@
 ### Removed
 
 - Unused `@types/mocha` from devDependencies (`package.json`)
+
+[Unreleased]: https://github.com/Hiprax/errors/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/Hiprax/errors/compare/v0.8.1...v0.8.2
