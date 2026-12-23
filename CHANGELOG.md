@@ -170,7 +170,7 @@
 
 ### Docs
 
-- Corrected the `CLAUDE.md` `handleCommonErrors` AxiosError bullet (message source is `err.message` + `err.response.statusText`; `err.response.data` is deliberately not read) and the AggregateError separator (`; `, not `, `) to match the implementation; documented the `createErrorMiddleware` factory, the `exposeServerErrors` option, and the `"./package.json"` export across `README.md` and `CLAUDE.md` (`CLAUDE.md`, `README.md`)
+- Corrected the `handleCommonErrors` AxiosError bullet in the project's reference documentation (message source is `err.message` + `err.response.statusText`; `err.response.data` is deliberately not read) and the AggregateError separator (`; `, not `, `) to match the implementation; documented the `createErrorMiddleware` factory, the `exposeServerErrors` option, and the `"./package.json"` export across `README.md` and the reference documentation (`README.md`)
 - Corrected `handleCommonErrors` AxiosError fallback row in `README.md`: previously implied the message was `"Bad gateway"`; the fallback is status 502 with message `"Error communicating with an external service"` (`README.md`)
 - Corrected `errorCodes` type description in `README.md` from `` `Map<number, string>` `` to `` `ReadonlyMap<number, string>` `` (`README.md`)
 - Corrected reference documentation inaccuracies in the `errorMiddleware` pipeline description and Implementation Details: `statusText` and `stack` are not read through `safeReadString` (only `message` is); each uses its own inline `try/catch` guard. The `CastError` `err.path` description now reflects the guarded coercion
@@ -199,7 +199,7 @@
 
 ### Docs
 
-- `CLAUDE.md` "CI / Workflow Conventions" section now documents the tag-protection ruleset alongside the existing branch-protection guidance, so a future contributor can re-create the ruleset from the checked-in `.github/rulesets/tags.json` without reverse-engineering the GitHub UI (`CLAUDE.md`)
+- The "CI / Workflow Conventions" section of the project's reference documentation now describes the tag-protection ruleset alongside the existing branch-protection guidance, so a future contributor can re-create the ruleset from the checked-in `.github/rulesets/tags.json` without reverse-engineering the GitHub UI
 
 ## [0.5.4] - 2026-05-12
 
@@ -211,7 +211,7 @@
 
 ### Docs
 
-- `CLAUDE.md` rewritten to drop OpenSSF Scorecard references in the CI conventions, security reporting, and branch protection sections. Manual SHA-pin and least-privilege workflow practices remain as they're still sound supply-chain hygiene independent of the OpenSSF program (`CLAUDE.md`)
+- The project's reference documentation was rewritten to drop OpenSSF Scorecard references in the CI conventions, security reporting, and branch protection sections. Manual SHA-pin and least-privilege workflow practices remain as they're still sound supply-chain hygiene independent of the OpenSSF program
 
 ## [0.5.3] - 2026-05-05
 

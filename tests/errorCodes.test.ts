@@ -8,7 +8,7 @@ describe("errorCodes map", () => {
     expect(errorCodes.get(500)).toBe("Internal Server Error");
   });
 
-  describe("read-only protections (Task 14a)", () => {
+  describe("read-only protections", () => {
     it("supports .has() for known and unknown codes", () => {
       expect(errorCodes.has(404)).toBe(true);
       expect(errorCodes.has(200)).toBe(false);
@@ -89,7 +89,7 @@ describe("errorCodes map", () => {
     });
   });
 
-  describe("Object.freeze hardening (Phase 3 Task 3.1)", () => {
+  describe("Object.freeze hardening", () => {
     it("is frozen (Object.isFrozen returns true)", () => {
       expect(Object.isFrozen(errorCodes)).toBe(true);
     });

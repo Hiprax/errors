@@ -131,7 +131,7 @@ describe("errorMiddleware integration (supertest + real express)", () => {
     expect(response.body.message).toContain("age must be a number");
   });
 
-  it("passes through an Axios upstream 404 (Task 7 behavior) as a 404 response", async () => {
+  it("passes through an Axios upstream 404 as a 404 response", async () => {
     const app = buildApp(() => {
       const err: any = new Error("Request failed with status code 404");
       err.name = "AxiosError";

@@ -169,7 +169,7 @@ describe("httpErrors utilities", () => {
     expect(err.message).toBe("custom not found");
   });
 
-  describe("cause option (Task 14b)", () => {
+  describe("cause option", () => {
     it("forwards cause to the produced ErrorHandler from notFound", () => {
       const original = new Error("db row missing");
       const err = httpErrors.notFound("User not found", { cause: original });

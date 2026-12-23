@@ -203,7 +203,7 @@ describe("errorMiddleware", () => {
     const nextThatThrows = (() => {
       throw new Error("next blew up");
     }) as unknown as NextFunction;
-    // Per Task 6 spec: errors raised by next() are real bugs and should
+    // Errors raised by next() are real bugs and should
     // surface, not be silently swallowed.
     expect(() => errorMiddleware(err, req, res, nextThatThrows)).toThrow(
       "next blew up"
@@ -360,7 +360,7 @@ describe("errorMiddleware", () => {
     expect(body.statusCode).toBe(409);
   });
 
-  describe("cause propagation in err.code switch (Task 2)", () => {
+  describe("cause propagation in err.code switch", () => {
     // Each code-mapped branch constructs a fresh ErrorHandler that should
     // carry the original error as `.cause` (Mongo duplicate-key, FS ENOENT,
     // network failure, etc.). The middleware does not include `cause` in the JSON
@@ -490,7 +490,7 @@ describe("errorMiddleware", () => {
     });
   });
 
-  describe("normalization pipeline precedence (Phase 3)", () => {
+  describe("normalization pipeline precedence", () => {
     // errorMiddleware runs handleCommonErrors(err) (switch on err.name) and
     // THEN a switch(err?.code) that can override the result. These tests pin
     // the contract that the err.code switch wins when an error matches both
@@ -523,7 +523,7 @@ describe("errorMiddleware", () => {
     });
   });
 
-  describe("createErrorMiddleware factory (Phase 4)", () => {
+  describe("createErrorMiddleware factory", () => {
     it("returns a length-4 handler that behaves identically to the default export", () => {
       const mw = createErrorMiddleware();
       expect(typeof mw).toBe("function");

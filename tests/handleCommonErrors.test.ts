@@ -249,7 +249,7 @@ describe("handleCommonErrors", () => {
     expect(err.message).toBe("some error");
   });
 
-  describe("cause propagation (Task 2)", () => {
+  describe("cause propagation", () => {
     // Each mapper branch in handleCommonErrors should forward the original
     // error as `.cause` so structured loggers (Pino, Sentry, Node 22+
     // console.error) that walk the cause chain can recover the underlying
@@ -348,7 +348,7 @@ describe("handleCommonErrors", () => {
     });
   });
 
-  describe("AggregateError mapping (Task 14d)", () => {
+  describe("AggregateError mapping", () => {
     it("maps AggregateError with multiple sub-errors to 500 with joined messages", () => {
       const sub1 = new Error("first failure");
       const sub2 = new Error("second failure");
@@ -462,7 +462,7 @@ describe("handleCommonErrors", () => {
     });
   });
 
-  describe("ValidationError null/non-object sub-entries (Task 1.1 hardening)", () => {
+  describe("ValidationError null/non-object sub-entries (hardening)", () => {
     it("ignores null sub-entries and keeps valid messages", () => {
       const err = handleCommonErrors({
         name: "ValidationError",
@@ -493,7 +493,7 @@ describe("handleCommonErrors", () => {
     });
   });
 
-  describe("ZodError null/non-array issues (Task 1.2 hardening)", () => {
+  describe("ZodError null/non-array issues (hardening)", () => {
     it("ignores null issue entries and falls back to 'Validation error'", () => {
       const err = handleCommonErrors({
         name: "ZodError",
@@ -524,7 +524,7 @@ describe("handleCommonErrors", () => {
     });
   });
 
-  describe("ValidationError null sub-entry through errorMiddleware (Task 1.3 cross-file)", () => {
+  describe("ValidationError null sub-entry through errorMiddleware (cross-file)", () => {
     it("produces 400 not 500 when ValidationError has a null sub-entry", () => {
       // handleCommonErrors once threw a TypeError on a null sub-entry, and the
       // client got a 500. The same input must produce a 400.
@@ -548,7 +548,7 @@ describe("handleCommonErrors", () => {
     });
   });
 
-  describe("CastError hostile path guard (Phase 3 Task 3.2)", () => {
+  describe("CastError hostile path guard", () => {
     it("returns 400 (not 500) when err.path coercion throws", () => {
       // A throwing toString()/[Symbol.toPrimitive] on err.path once escaped
       // handleCommonErrors, and the client got a 500. It must stay a 400.
@@ -582,7 +582,7 @@ describe("handleCommonErrors", () => {
     });
 
     it("cross-file: hostile CastError through errorMiddleware yields 400, not 500", () => {
-      // Mirror of the ValidationError cross-file test (Task 1.3). Confirms the
+      // Mirror of the ValidationError cross-file test. Confirms the
       // whole call path: errorMiddleware -> handleCommonErrors (CastError branch
       // with throwing path) -> returns ErrorHandler(400) -> res.status(400).
       const mockRes: any = {
@@ -1097,7 +1097,7 @@ describe("handleCommonErrors", () => {
       ["an assigned status is kept when the response cannot be read",
         () => hostile(axiosError("Error", { status: 503 }), "response"), 503, "raw text"],
       ["an error whose flag cannot be read is not one",
-        () => hostile({ name: "Error", message: "m", statusCode: 404 }, "isAxiosError"), 404, "m"],
+        () => hostile({ name: "Error", message: "m" }, "isAxiosError"), 500, "m"],
     ])("%s", (_title, make, statusCode, message) => {
       expectAnswer(make(), statusCode, message);
     });

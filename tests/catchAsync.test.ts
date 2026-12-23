@@ -917,7 +917,7 @@ describe("catchAsync", () => {
     });
   });
 
-  describe("Class decorator inheritance isolation (Task 2)", () => {
+  describe("Class decorator inheritance isolation", () => {
     it("does not mutate the parent class prototype when a subclass is decorated", () => {
       class BaseController {
         async list(req: Request, res: Response, next: NextFunction) {
@@ -1441,7 +1441,7 @@ describe("catchAsync", () => {
     });
   });
 
-  describe("Idempotence guard (Task 10)", () => {
+  describe("Idempotence guard", () => {
     it("returns the same wrapper when catchAsync is applied twice to a function", () => {
       const handler = (req: Request, res: Response, next: NextFunction) => {
         next();
@@ -1502,7 +1502,7 @@ describe("catchAsync", () => {
     });
   });
 
-  describe("Decorator signature compatibility (Task 14c)", () => {
+  describe("Decorator signature compatibility", () => {
     it("legacy decorator call (single argument) wraps the class", async () => {
       class LegacyController {
         async legacyMethod(_req: Request, _res: Response, _next: NextFunction) {
@@ -1599,7 +1599,7 @@ describe("catchAsync", () => {
     });
   });
 
-  describe("Arity preservation (Task 9)", () => {
+  describe("Arity preservation", () => {
     // Express's `app.use` distinguishes a normal request handler from an error
     // handler purely by `Function.length` (3 vs 4). The wrapper produced by
     // `catchAsync` MUST report the correct arity or registering

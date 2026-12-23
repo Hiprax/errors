@@ -74,7 +74,7 @@ describe("ErrorHandler", () => {
     }
   });
 
-  describe("cause option (Task 14b)", () => {
+  describe("cause option", () => {
     it("preserves cause when provided", () => {
       const original = new Error("original failure");
       const err = new ErrorHandler("wrapped", 500, { cause: original });
