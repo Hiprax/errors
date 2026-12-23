@@ -19,6 +19,7 @@
 - A duplicate-key error (`code: 11000`) whose field list only just fits in a JavaScript string, without room for the rest of the message, no longer makes `errorMiddleware` throw. It answers 400 with the field list `unknown`, and if the headers were already sent, the original error reaches `next` (`src/errorMiddleware.ts`)
 - **Response change:** an error from Zod Mini or `zod/v4/core` (named `$ZodError`) answers 400 with the messages of its issues, like a `ZodError`. Before, it answered 500 with a raw JSON dump of the issues, unless `exposeServerErrors: false` redacted it or the application had assigned a status, which is no longer used (`src/handleCommonErrors.ts`)
 - `@catchAsync` no longer overrides a getter, or a property that is not a function, of a nearer parent class with a farther parent's method of the same name. If such a getter returns a function, that function now runs instead of the farther method. It is not wrapped, so on Express 4 its rejected promise does not reach `next` (an unhandled rejection); wrap it with `catchAsync` inside the getter (`src/catchAsync.ts`)
+- The documentation no longer says that `errorMiddleware` passes the original error to loggers; it logs nothing. The README now shows a logging middleware to register after the routes and directly before `errorMiddleware` (`README.md`, `src/errorMiddleware.ts`)
 
 ### Security
 

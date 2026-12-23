@@ -14,14 +14,15 @@ import { createErrorMiddleware, ErrorHandler, errorMiddleware } from "../src";
 /**
  * Integration tests for `errorMiddleware`, run once per supported Express major:
  * what it does with a response the failed handler had already started to
- * describe, and how it answers an application's own error classes.
+ * describe, how it answers an application's own error classes, and what a logging
+ * middleware registered before it receives.
  *
  * `res.json()` keeps a `Content-Type` that is already set, and Node sends every
  * header it was given, so the headers of the body the handler meant to send
- * would otherwise travel with the JSON error. Nothing is faked: each test
- * builds a real app with one route and asserts the wire-level response with
- * `supertest`. Every request carries a timeout, so a response that is never
- * sent fails fast instead of hanging.
+ * would otherwise travel with the JSON error. Express and the connection are
+ * real: each test builds an app with one route and asserts the wire-level
+ * response with `supertest`. Every request carries a timeout, so a response that
+ * is never sent fails fast instead of hanging.
  *
  * Handlers send constant messages only; none writes a request-derived value
  * into a response.
@@ -71,6 +72,11 @@ function describeDownload(res: Response): void {
   res.setHeader("Content-Range", "bytes 0-1/2");
   res.setHeader("ETag", '"x"');
   res.setHeader("Last-Modified", LAST_MODIFIED);
+}
+
+/** Resolves after the immediates that are already queued have run. */
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 /**
@@ -426,5 +432,85 @@ describe.each(MAJORS)("errorMiddleware with an application's own error class on 
     const response = await get(app);
 
     expectErrorBody(response, 404, "Not Found", "Resource not found");
+  });
+});
+
+describe.each(MAJORS)("a logging middleware before errorMiddleware on %s", (_label, createApp) => {
+  /**
+   * The recipe of the README section "Logging errors", around a logger that
+   * records its calls.
+   */
+  function buildLoggedApp(handler: RequestHandler): {
+    app: Express;
+    logged: unknown[][];
+  } {
+    const logger = { error: jest.fn() };
+    const logErrors: ErrorRequestHandler = (err, req, _res, next) => {
+      logger.error({ err, method: req.method, url: req.originalUrl });
+      next(err);
+    };
+
+    const app = createApp();
+    app.get("/", handler);
+    app.use(logErrors);
+    app.use(createErrorMiddleware({ exposeServerErrors: false }));
+    return { app, logged: logger.error.mock.calls };
+  }
+
+  /** One call, with the very object the handler threw: a copy would not pass. */
+  function expectLoggedOnce(logged: unknown[][], thrown: Error): void {
+    expect(logged).toEqual([[{ err: thrown, method: "GET", url: "/" }]]);
+    expect((logged[0][0] as { err: unknown }).err).toBe(thrown);
+  }
+
+  it("logs the original error once while production clients get only the status text", async () => {
+    const thrown = new Error("no route to db.internal");
+    const originalEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    // Where Express prints an error that no middleware answered.
+    const printed = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { app, logged } = buildLoggedApp(() => {
+        throw thrown;
+      });
+
+      const response = await get(app);
+
+      expect(response.status).toBe(500);
+      // The whole body: neither the message nor a stack is in it.
+      expect(response.body).toEqual({
+        success: false,
+        message: "Internal Server Error",
+        statusCode: 500,
+        statusText: "Internal Server Error",
+      });
+      expect(response.text).not.toContain("db.internal");
+      expectLoggedOnce(logged, thrown);
+      // Express's router and its final handler each defer by one event-loop turn,
+      // so the client can have the response before Express would print.
+      await nextTurn();
+      await nextTurn();
+      expect(printed).not.toHaveBeenCalled();
+    } finally {
+      printed.mockRestore();
+      process.env.NODE_ENV = originalEnv;
+    }
+  });
+
+  it("logs the original error once when the response has already started, and the client sees the connection reset", async () => {
+    const thrown = new Error("stream failed");
+    const { app, logged } = buildLoggedApp((_req, res) => {
+      res.write("partial");
+      throw thrown;
+    });
+
+    const outcome = await get(app).then(
+      () => "completed",
+      (err: { code?: unknown }) => err.code
+    );
+
+    // A request that hangs would reject with ECONNABORTED instead.
+    expect(outcome).toBe("ECONNRESET");
+    expectLoggedOnce(logged, thrown);
   });
 });

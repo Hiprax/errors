@@ -362,9 +362,8 @@ describe("errorMiddleware", () => {
 
   describe("cause propagation in err.code switch (Task 2)", () => {
     // Each code-mapped branch constructs a fresh ErrorHandler that should
-    // carry the original error as `.cause` so structured loggers can walk
-    // back to the raw upstream cause (Mongo duplicate-key, FS ENOENT, network
-    // failure, etc.). The middleware does not include `cause` in the JSON
+    // carry the original error as `.cause` (Mongo duplicate-key, FS ENOENT,
+    // network failure, etc.). The middleware does not include `cause` in the JSON
     // response (by design — avoids leaking upstream payloads). To assert it
     // we observe the constructed ErrorHandler by patching res.status to
     // capture the live `error.statusCode` call (uninteresting) and instead

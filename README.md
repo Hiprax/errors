@@ -146,7 +146,7 @@ app.use(errorMiddleware);
 
 | Option               | Default | Description                                                                                                                                                                                                                                                                                                          |
 |----------------------|---------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `exposeServerErrors` | `true`  | When `false`, server-error (`statusCode >= 500`) messages are replaced with the generic status text (e.g. `"Internal Server Error"`) **in production only** (`NODE_ENV === "production"`), so internal details are not leaked to clients. Client errors (4xx) and non-production responses are unaffected, and the original error stays reachable to structured loggers via `err.cause`. |
+| `exposeServerErrors` | `true`  | When `false`, server-error (`statusCode >= 500`) messages are replaced with the generic status text (e.g. `"Internal Server Error"`) **in production only** (`NODE_ENV === "production"`), so internal details are not leaked to clients. Client errors (4xx) and non-production responses are unaffected. The middleware logs nothing, so a redacted message is lost unless you log it yourself; see [Logging errors](#logging-errors). |
 
 ```ts
 import { createErrorMiddleware } from "@hiprax/errors";
@@ -158,6 +158,27 @@ app.use(createErrorMiddleware({ exposeServerErrors: false }));
 > Like the `stack` field, this redaction is production-gated: in development/test the real 5xx message is still shown so you can debug, and 4xx messages are never redacted.
 
 > **Redaction follows the resolved status.** Only a response whose final status is 500 or above is redacted, after the status has been resolved from `err.statusCode` / `err.status` (see [`handleCommonErrors`](#handlecommonerrors)) and from the `err.code` mappings. An error that is not mapped by name or as an axios error, and that carries a known 4xx `status` (one in the built-in status table) and no numeric `statusCode`, therefore answers with its 4xx status and its own message, exactly like an error with the same numeric `statusCode`. For HTTP-client SDK errors such as Octokit's `RequestError` (whose `name` is `"HttpError"`), that message can include text from the upstream response body. In 0.7.1 and earlier such an error resolved to 500, so its message was redacted. A 5xx `status` is still redacted.
+
+#### Logging errors
+
+`errorMiddleware` logs nothing, and once it answers, Express's own error logging no longer runs either. To keep a record of errors, register a logging middleware after all your routes and directly before `errorMiddleware`:
+
+```ts
+import type { ErrorRequestHandler } from "express";
+import { createErrorMiddleware } from "@hiprax/errors";
+
+const logErrors: ErrorRequestHandler = (err, req, _res, next) => {
+  logger.error({ err, method: req.method, url: req.originalUrl });
+  next(err);
+};
+
+app.use(logErrors); // after all routes, directly before errorMiddleware: it receives the original error
+app.use(createErrorMiddleware({ exposeServerErrors: false })); // last: it answers
+```
+
+Here `logger` is your own. It receives every error that reaches `errorMiddleware`, 4xx included, before this package maps it. `err.statusCode` is therefore often not set, or is not the status the client gets. An `ErrorHandler` you threw with a `cause` still carries it, so log the error object, not only `err.stack`. A logger that writes plain JSON needs an error serializer, because `JSON.stringify` drops the message, stack and cause of a standard `Error`.
+
+> **Log entries can hold secrets.** `req.originalUrl` contains the query string, an axios error holds the request with its headers, and the error for a malformed JSON body holds the raw body. Configure your logger to redact them.
 
 ---
 
@@ -186,7 +207,7 @@ Maps common library/framework errors to `ErrorHandler` instances by `err.name`. 
 
 > **Status resolution for other errors.** For an error that no named row of the table answers, a numeric `err.statusCode` wins, and `err.status` is then not read at all. Without one, a numeric `err.status` is used, following Express's own convention (the response status comes from `err.status` or `err.statusCode`). The precedence differs from Express's default error handler, which checks `err.status` first; here `statusCode` wins so that every error with a numeric `statusCode` resolves exactly as before. This is what makes express-jwt's `UnauthorizedError` (`status` 401) and passport's `AuthenticationError` (`status`, 401 by default), which set no `statusCode`, answer with that status instead of 500. HTTP-client SDK errors that carry the upstream status as a numeric `status`, such as Octokit's `RequestError` (whose `name` is `"HttpError"`), pass that status through too, just as `AxiosError` upstream statuses do. A non-numeric `status` (for example the string `"401"`), a code outside the table (for example 299), or a `status` getter that throws resolves to 500.
 
-> **Cause chain.** Every mapper branch above (and every `err.code` mapping in `errorMiddleware` — `ENOENT`, `11000`, `EBADCSRFTOKEN`, `ECONNREFUSED` / `ECONNRESET` / `ETIMEDOUT`) preserves the original error on `.cause`. Structured loggers (Pino's `err` serializer, Sentry, Node 22+ `console.error`, OpenTelemetry's `exception.cause`) walk this chain to surface the underlying library-specific error (e.g. the original Mongoose validation, Axios `response.data`, Zod `issues[*].path`). The JSON response body intentionally omits `cause` to avoid leaking upstream payloads — read it from the live `Error` instance via your logger of choice.
+> **Cause chain.** The `ErrorHandler` that `handleCommonErrors` returns keeps the original error on `.cause`, unless the thrown value is not an object. This is for code that calls `handleCommonErrors` itself: it can still reach the library's own error, for example a Mongoose validation error, the `response.data` of an axios error or the `path` of a Zod issue. `errorMiddleware` uses its normalized error only to build the response and passes it to nobody, and the JSON body omits `cause` so that upstream payloads do not leak. To log the errors that reach the middleware, see [Logging errors](#logging-errors).
 
 #### Your own error classes
 
@@ -545,16 +566,18 @@ and fails if statements, branches, functions or lines drop below 100% (the
 every Node version in its matrix, so the same floor applies there.
 
 The suite includes integration tests that go through a real Express app with
-`supertest`, with nothing faked. `tests/catchAsync.integration.test.ts` runs
-its behavior cases against both supported majors, Express 4 (installed as the
-`express4` development alias) and Express 5, plus one Express 5-only check that
-the router receives a native promise; a harness test checks that the two really
-are different majors. `tests/errorMiddleware.integration.test.ts` runs against
-Express 5. `tests/errorMiddleware.majors.integration.test.ts` checks on both
-majors that an error response does not inherit the headers of the body the
-handler meant to send, and that an application's own error class keeps its status
-and message. `tests/realLibraries.test.ts` maps errors that the real libraries
-raise; the axios ones come from calls that never leave the loopback interface.
+`supertest`; in those tests, Express and the connection are never faked.
+`tests/catchAsync.integration.test.ts` runs its behavior cases against both
+supported majors, Express 4 (installed as the `express4` development alias) and
+Express 5, plus one Express 5-only check that the router receives a native
+promise; a harness test checks that the two really are different majors.
+`tests/errorMiddleware.integration.test.ts` runs against Express 5.
+`tests/errorMiddleware.majors.integration.test.ts` checks on both majors that an
+error response does not inherit the headers of the body the handler meant to send,
+that an application's own error class keeps its status and message, and that the
+logging middleware shown above receives the original error.
+`tests/realLibraries.test.ts` maps errors that the real libraries raise; the axios
+ones come from calls that never leave the loopback interface.
 
 `npm run test:types` type-checks the whole `tests/`
 tree, including `tests/types/*.test-d.ts`, which asserts things no runtime test can

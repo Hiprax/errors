@@ -35,9 +35,9 @@ export interface ErrorMiddlewareOptions {
    * - `false`: in production (`NODE_ENV === "production"`), replace the message
    *   for `statusCode >= 500` with the generic status text (e.g. "Internal
    *   Server Error") so internal details are not leaked to the client
-   *   (CWE-209). The original error remains available to structured loggers via
-   *   `err.cause`. Client errors (4xx) and non-production responses are
-   *   unaffected.
+   *   (CWE-209). Client errors (4xx) and non-production responses are
+   *   unaffected. The middleware logs nothing. To log the original error,
+   *   register a logging middleware after the routes and before this one.
    */
   exposeServerErrors?: boolean;
 }
@@ -214,9 +214,7 @@ export function createErrorMiddleware(
     }
 
     // Map various known Node/Mongo/Network codes to friendlier messages.
-    // Each branch forwards the original error as `cause` so structured loggers
-    // (Pino, Sentry, Node 22+ console.error) can walk `err.cause` back to the
-    // raw upstream error (Mongo duplicate-key, FS ENOENT, network failure, etc.).
+    // Each branch keeps the original error as `cause`.
     switch (code) {
       case "ENOENT":
         error = new ErrorHandler("Resource not found", 404, { cause: err });
@@ -288,11 +286,11 @@ export function createErrorMiddleware(
     // false, redact the resolved message for `statusCode >= 500` responses in
     // production, substituting the generic status text so internal details
     // (DSNs, stack-derived strings, upstream payloads) are not leaked to the
-    // client. The original error is still reachable to structured loggers via
-    // `err.cause`. Client errors (4xx) and non-production responses are
-    // unaffected, and the default (`exposeServerErrors: true`) skips this
-    // block entirely — preserving the historical zero-config behavior
-    // byte-for-byte.
+    // client. Nothing is logged here; a logging middleware registered after
+    // the routes and before this one receives the original error. Client errors
+    // (4xx) and non-production responses are unaffected, and the default
+    // (`exposeServerErrors: true`) skips this block entirely — preserving the
+    // historical zero-config behavior byte-for-byte.
     let responseMessage = safeMessage;
     if (!exposeServerErrors && isProd && error.statusCode >= 500) {
       /* istanbul ignore next -- defensive: the `?? "Internal Server Error"`
