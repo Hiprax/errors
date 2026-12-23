@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-23
+
 ### Added
 
 - Node 26 is now part of the CI matrix (`.github/workflows/ci.yml`)
@@ -372,5 +374,6 @@
 
 - Unused `@types/mocha` from devDependencies (`package.json`)
 
-[Unreleased]: https://github.com/Hiprax/errors/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/Hiprax/errors/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/Hiprax/errors/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/Hiprax/errors/compare/v0.8.1...v0.8.2
