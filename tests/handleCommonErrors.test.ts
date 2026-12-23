@@ -1,6 +1,6 @@
 import { constants } from "node:buffer";
 import { runInNewContext } from "node:vm";
-import { handleCommonErrors, errorMiddleware } from "../src";
+import { ErrorHandler, handleCommonErrors, errorMiddleware } from "../src";
 
 describe("handleCommonErrors", () => {
   it("maps CastError to 400 with path", () => {
@@ -901,6 +901,177 @@ describe("handleCommonErrors", () => {
       ["the error is a revoked Proxy", () => revoked({}), 500, "Unexpected error occurred"],
     ])("%s", (_title, make, statusCode, message) => {
       expectAnswer(make(), statusCode, message);
+    });
+  });
+
+  describe("errors built on ErrorHandler", () => {
+    /** An application's own class, which may share its name with a library error. */
+    class AppError extends ErrorHandler {
+      constructor(name: string, message = "Email is taken", statusCode = 422) {
+        super(message, statusCode);
+        this.name = name;
+      }
+    }
+
+    it.each([
+      "CastError",
+      "ValidationError",
+      "ZodError",
+      "JsonWebTokenError",
+      "TokenExpiredError",
+      "NotBeforeError",
+      "AxiosError",
+      "SyntaxError",
+      "AggregateError",
+      "EmailTakenError",
+    ])("keep their own status and message when named %s", (name) => {
+      expectAnswer(new AppError(name), 422, "Email is taken");
+    });
+
+    it("do not have their errors map joined into the message", () => {
+      const error = Object.assign(new AppError("ValidationError"), {
+        errors: { email: { message: "joined" } },
+      });
+
+      expectAnswer(error, 422, "Email is taken");
+    });
+
+    it("are not taken for a failed axios call when they carry its fields", () => {
+      const error = Object.assign(new AppError("AxiosError", "Billing is down", 503), {
+        isAxiosError: true,
+        response: { status: 404, statusText: "Not Found" },
+      });
+
+      expectAnswer(error, 503, "Billing is down");
+    });
+
+    it("are recognized when another loaded copy of the package made them", () => {
+      // An application can load the ESM and the CJS build, which are two classes.
+      const loaded: Array<typeof ErrorHandler> = [];
+      jest.isolateModules(() => {
+        loaded.push(
+          jest.requireActual<{ default: typeof ErrorHandler }>("../src/ErrorHandler").default
+        );
+      });
+      const [OtherErrorHandler] = loaded;
+      expect(OtherErrorHandler).not.toBe(ErrorHandler);
+      class CastError extends OtherErrorHandler {
+        override name = "CastError";
+      }
+      const error = new CastError("Already booked", 409);
+      expect(error).not.toBeInstanceOf(ErrorHandler);
+
+      expectAnswer(error, 409, "Already booked");
+      expect(handleCommonErrors(error)).toBeInstanceOf(ErrorHandler);
+    });
+
+    it("answer 500 when their status was changed to one that is not an error", () => {
+      const error = Object.assign(new AppError("ValidationError"), { statusCode: 200 });
+
+      expectAnswer(error, 500, "Email is taken");
+    });
+
+    it.each<Row>([
+      ["name", () => hostile(new AppError("ValidationError"), "name"), 422, "Email is taken"],
+      ["message", () => hostile(new AppError("ValidationError"), "message"), 422, "Unhandled server error"],
+      ["statusCode, status is used",
+        () => hostile(Object.assign(new AppError("ValidationError"), { status: 403 }), "statusCode"),
+        403, "Email is taken"],
+    ])("keep what can be read when a property throws (%s)", (_title, make, statusCode, message) => {
+      expectAnswer(make(), statusCode, message);
+    });
+  });
+
+  describe("recognizes a failed axios call by its isAxiosError flag", () => {
+    const SERVICE_FAILED = "Error communicating with an external service";
+    const NOT_FOUND = { status: 404, statusText: "Not Found" };
+    /** `name` is that of the error axios wrapped, or "Error" before axios 0.27. */
+    const axiosError = (name: string, properties: object = {}) =>
+      Object.assign(new Error("raw text"), { name, isAxiosError: true }, properties);
+
+    it.each<Row>([
+      ["the upstream status passes through (before axios 0.27)",
+        () => axiosError("Error", { response: NOT_FOUND }), 404, "raw text (Not Found)"],
+      ["a status that axios copied from the response is not an assigned one",
+        () => axiosError("Error", { status: 200, response: { status: 200 } }), 502, SERVICE_FAILED],
+      ["the name of the error that axios wrapped does not decide",
+        () => axiosError("AggregateError", { errors: [new Error("connect to db.internal")] }), 502, SERVICE_FAILED],
+      ["the text of another wrapped error is sent with the upstream status",
+        () => axiosError("TypeError", { status: 404, response: NOT_FOUND }), 404, "raw text (Not Found)"],
+      ["the flag may be inherited, as in axios 0.27",
+        () => Object.assign(Object.create({ isAxiosError: true }), { name: "Error", message: "raw text" }),
+        502, SERVICE_FAILED],
+      ["the text of a parser is not sent, because it can quote the body",
+        () => axiosError("SyntaxError", { message: '"secret" is not valid JSON', response: NOT_FOUND }),
+        404, `${SERVICE_FAILED} (Not Found)`],
+      ["a statusCode that is not a number is not an assigned one",
+        () => axiosError("Error", { statusCode: "503" }), 502, SERVICE_FAILED],
+      ["a status that is not a number is not an assigned one",
+        () => axiosError("Error", { status: "503" }), 502, SERVICE_FAILED],
+      ["an unreadable response, statusCode and status count as missing",
+        () => hostile(axiosError("Error"), "response", "statusCode", "status"), 502, SERVICE_FAILED],
+      ["an assigned status is kept when the response cannot be read",
+        () => hostile(axiosError("Error", { status: 503 }), "response"), 503, "raw text"],
+      ["an error whose flag cannot be read is not one",
+        () => hostile({ name: "Error", message: "m", statusCode: 404 }, "isAxiosError"), 404, "m"],
+    ])("%s", (_title, make, statusCode, message) => {
+      expectAnswer(make(), statusCode, message);
+    });
+
+    it.each<Row>([
+      ["statusCode", () => axiosError("Error", { statusCode: 503 }), 503, "raw text"],
+      ["statusCode, with a response",
+        () => axiosError("Error", { statusCode: 503, response: NOT_FOUND }), 503, "raw text"],
+      ["status, without a response", () => axiosError("Error", { status: 503 }), 503, "raw text"],
+      ["status, different from the upstream one",
+        () => axiosError("Error", { status: 503, response: NOT_FOUND }), 503, "raw text"],
+      ["statusCode, under a name with its own row (SyntaxError)",
+        () => axiosError("SyntaxError", { statusCode: 503, response: NOT_FOUND }),
+        400, "Malformed JSON or invalid syntax"],
+      ["status, under a name with its own row (SyntaxError)",
+        () => axiosError("SyntaxError", { status: 503, response: { status: 200 } }),
+        400, "Malformed JSON or invalid syntax"],
+      ["statusCode, under a name with its own row (AggregateError)",
+        () => axiosError("AggregateError", { statusCode: 503 }), 500, "Multiple errors occurred"],
+    ])("leaves an error to the other rules when the application assigned a status (%s)",
+      (_title, make, statusCode, message) => {
+        expectAnswer(make(), statusCode, message);
+      });
+
+    it("does not look for an assigned status on an error named AxiosError", () => {
+      expectAnswer(axiosError("AxiosError", { statusCode: 503 }), 502, SERVICE_FAILED);
+      expectAnswer(
+        axiosError("AxiosError", { status: 503, response: NOT_FOUND }),
+        404,
+        "raw text (Not Found)"
+      );
+    });
+
+    it.each(["yes", 1, {}, false])("ignores the flag when it is %j instead of true", (flag) => {
+      expectAnswer({ name: "Error", message: "m", isAxiosError: flag }, 500, "m");
+    });
+
+    it("answers a refused connection with the text of its code in the middleware", () => {
+      const error = axiosError("Error", {
+        code: "ECONNREFUSED",
+        message: "connect ECONNREFUSED 127.0.0.1:5432",
+      });
+      expectAnswer(error, 502, SERVICE_FAILED);
+
+      const json = jest.fn();
+      const status = jest.fn(() => ({ json }));
+      const next = jest.fn();
+      errorMiddleware(error, {} as any, { headersSent: false, status } as any, next);
+
+      expect(status.mock.calls).toEqual([[502]]);
+      expect(json).toHaveBeenCalledTimes(1);
+      expect(json.mock.calls[0][0]).toMatchObject({
+        success: false,
+        message: "Upstream network error",
+        statusCode: 502,
+        statusText: "Bad Gateway",
+      });
+      expect(next).not.toHaveBeenCalled();
     });
   });
 

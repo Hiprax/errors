@@ -16,6 +16,16 @@ export interface ErrorHandlerOptions {
 }
 
 /**
+ * Marks every `ErrorHandler`, subclass instances included, for
+ * `handleCommonErrors`. `Symbol.for(...)` is shared between loaded copies of
+ * the package (its ESM and CJS builds are separate classes), where
+ * `instanceof` is not. Internal: not exported from the package entry.
+ */
+export const ERROR_HANDLER_BRAND: symbol = Symbol.for(
+  "@hiprax/errors:ErrorHandler"
+);
+
+/**
  * Custom error class for standardized error handling.
  * Extends the built-in `Error` class to include HTTP status codes and descriptions.
  *
@@ -70,5 +80,9 @@ class ErrorHandler extends Error {
     }
   }
 }
+
+Object.defineProperty(ErrorHandler.prototype, ERROR_HANDLER_BRAND, {
+  value: true,
+});
 
 export default ErrorHandler;

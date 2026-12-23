@@ -1,4 +1,4 @@
-import axios, { type AxiosError } from "axios";
+import axios, { type AxiosError, type AxiosRequestConfig } from "axios";
 import Joi from "joi";
 import jwt from "jsonwebtoken";
 import * as yup from "yup";
@@ -7,7 +7,12 @@ import { z as z3 } from "zod/v3";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import type { AddressInfo, Server, Socket } from "node:net";
+import {
+  createServer as createNetServer,
+  type AddressInfo,
+  type Server,
+  type Socket,
+} from "node:net";
 import { join, sep } from "node:path";
 import { ErrorHandler, handleCommonErrors } from "../src";
 
@@ -144,6 +149,12 @@ describe("handleCommonErrors with errors from zod", () => {
 });
 
 describe("handleCommonErrors with errors from axios", () => {
+  const SERVICE_FAILED = "Error communicating with an external service";
+
+  /** The error of a real `GET` that no proxy variable can redirect. */
+  const failedGet = (url: string, config: AxiosRequestConfig = {}) =>
+    caught(() => axios.get(url, { proxy: false, timeout: REQUEST_TIMEOUT_MS, ...config }));
+
   it("passes an upstream 404 through without the upstream body", async () => {
     const upstream = createServer((_req, res) => {
       res.statusCode = 404;
@@ -151,9 +162,7 @@ describe("handleCommonErrors with errors from axios", () => {
     });
 
     await withServer(upstream, async (origin) => {
-      const error = await caught(() =>
-        axios.get(origin, { proxy: false, timeout: REQUEST_TIMEOUT_MS })
-      );
+      const error = await failedGet(origin);
 
       expect(error).toHaveProperty("name", "AxiosError");
       expect((error as AxiosError).response?.data).toBe("secret");
@@ -165,4 +174,99 @@ describe("handleCommonErrors with errors from axios", () => {
       expect(mapped.message).not.toContain("secret");
     });
   });
+
+  /** Answers every connection with bytes that are not HTTP. */
+  function createGarbageServer(): Server {
+    return createNetServer((socket) => {
+      // Without a listener, a reset by the client would be an uncaught exception.
+      socket.on("error", () => undefined);
+      socket.once("data", () => socket.end("garbage"));
+    });
+  }
+
+  /** Runs `use` with the error of a call to a server that does not speak HTTP. */
+  async function withGarbageError(use: (error: AxiosError) => void): Promise<void> {
+    await withServer(createGarbageServer(), async (origin) => {
+      const error = await failedGet(origin);
+
+      // axios keeps the name of the parser's error, so only the flag tells.
+      expect(error).toMatchObject({
+        name: "Error",
+        isAxiosError: true,
+        code: expect.stringMatching(/^HPE_/),
+      });
+      expect(error).not.toHaveProperty("response");
+      expect(error).not.toHaveProperty("status");
+      expect(error).not.toHaveProperty("statusCode");
+      use(error as AxiosError);
+    });
+  }
+
+  it("answers 502 without the raw text when the upstream does not speak HTTP", async () => {
+    await withGarbageError((error) => {
+      expect(error.message).toMatch(/^Parse Error/);
+      const mapped = expectMapped(error, 502, SERVICE_FAILED);
+      expect(mapped.message).not.toContain(error.message);
+    });
+  });
+
+  it("answers 502 without the host name when it cannot be resolved", async () => {
+    const error = await failedGet("http://db.internal/", {
+      // Stands in for DNS, which a test must not use.
+      lookup: (_name: string, _options: object, done: (error: Error, address: string) => void) =>
+        done(Object.assign(new Error("getaddrinfo ENOTFOUND db.internal"), { code: "ENOTFOUND" }), ""),
+    });
+
+    expect(error).toMatchObject({ name: "Error", isAxiosError: true, code: "ENOTFOUND" });
+    expect((error as AxiosError).message).toContain("db.internal");
+    const mapped = expectMapped(error, 502, SERVICE_FAILED);
+    expect(mapped.message).not.toContain("db.internal");
+  });
+
+  it.each(["statusCode", "status"])("keeps a %s that the application assigned", async (key) => {
+    await withGarbageError((error) => {
+      Object.assign(error, { [key]: 503 });
+
+      expectMapped(error, 503, error.message);
+    });
+  });
+
+  it("answers 502 for a request aborted before it starts", async () => {
+    await withServer(createGarbageServer(), async (origin) => {
+      const error = await failedGet(origin, { signal: AbortSignal.abort() });
+
+      expect(error).toMatchObject({ name: "CanceledError", isAxiosError: true });
+      expectMapped(error, 502, SERVICE_FAILED);
+    });
+  });
+
+  it.each([
+    [200, 502, SERVICE_FAILED],
+    [404, 404, `${SERVICE_FAILED} (Not Found)`],
+    [500, 500, `${SERVICE_FAILED} (Internal Server Error)`],
+  ])(
+    "does not blame the client or quote the body for broken JSON with status %i",
+    async (upstreamStatus, statusCode, message) => {
+      const upstream = createServer((_req, res) => {
+        res.statusCode = upstreamStatus;
+        res.end("secret");
+      });
+
+      await withServer(upstream, async (origin) => {
+        const error = await failedGet(origin, {
+          responseType: "json",
+          transitional: { silentJSONParsing: false },
+        });
+
+        expect(error).toMatchObject({
+          name: "SyntaxError",
+          isAxiosError: true,
+          response: { status: upstreamStatus },
+        });
+        // The parser's own text, which quotes the body from Node 20 on.
+        expect((error as AxiosError).message).toMatch(/^Unexpected token/);
+        expectMapped(error, statusCode, message);
+      });
+    }
+  );
 });

@@ -12,8 +12,9 @@ import { join } from "node:path";
 import { createErrorMiddleware, ErrorHandler, errorMiddleware } from "../src";
 
 /**
- * Integration tests for what `errorMiddleware` does with a response the failed
- * handler had already started to describe, run once per supported Express major.
+ * Integration tests for `errorMiddleware`, run once per supported Express major:
+ * what it does with a response the failed handler had already started to
+ * describe, and how it answers an application's own error classes.
  *
  * `res.json()` keeps a `Content-Type` that is already set, and Node sends every
  * header it was given, so the headers of the body the handler meant to send
@@ -394,5 +395,36 @@ describe.each(MAJORS)("errorMiddleware after a failed handler on %s", (_label, c
     const { res } = response as unknown as { res: IncomingMessage };
     expect(res.statusMessage).toBe("Internal Server Error");
     expectErrorBody(response, 500, "Internal Server Error", "insert failed");
+  });
+});
+
+describe.each(MAJORS)("errorMiddleware with an application's own error class on %s", (_label, createApp) => {
+  /** Shares its name with the error Mongoose, Joi and Yup throw. */
+  class ValidationError extends ErrorHandler {
+    readonly errors = { email: { message: "joined" } };
+    constructor() {
+      super("Email is taken", 422);
+      this.name = "ValidationError";
+    }
+  }
+
+  it("answers with the status and message of the class", async () => {
+    const app = buildApp(createApp, () => {
+      throw new ValidationError();
+    });
+
+    const response = await get(app);
+
+    expectErrorBody(response, 422, "Unprocessable Content", "Email is taken");
+  });
+
+  it("still lets a known err.code decide", async () => {
+    const app = buildApp(createApp, () => {
+      throw Object.assign(new ValidationError(), { code: "ENOENT" });
+    });
+
+    const response = await get(app);
+
+    expectErrorBody(response, 404, "Not Found", "Resource not found");
   });
 });

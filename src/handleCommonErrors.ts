@@ -1,4 +1,4 @@
-import ErrorHandler from "./ErrorHandler";
+import ErrorHandler, { ERROR_HANDLER_BRAND } from "./ErrorHandler";
 import errorCodes from "./errorCodes";
 
 /** The longest array the language allows. */
@@ -81,7 +81,25 @@ function joinTexts(
   return parts.filter(Boolean).join(separator) || undefined;
 }
 
-function mapAxiosFailure(err: object): ErrorHandler {
+/**
+ * True for an error to answer as a failed axios call. The name is not enough:
+ * axios copies the name of the error it wraps (`"Error"` for a DNS failure,
+ * `"SyntaxError"` for an unparsable upstream body), so the `isAxiosError` flag
+ * decides. Under a name other than "AxiosError", a status that the application
+ * assigned leaves the error to the other rules. That is a numeric `statusCode`,
+ * which axios itself never sets, or a numeric `status` other than the response's,
+ * which is the one axios sets. (axios can also copy either from the error it
+ * wraps, and that counts as assigned.)
+ */
+function isAxiosFailure(err: object, name: unknown): boolean {
+  if (name === "AxiosError") return true;
+  if (read(err, "isAxiosError") !== true) return false;
+  if (typeof read(err, "statusCode") === "number") return false;
+  const status = read(err, "status");
+  return typeof status !== "number" || status === read(read(err, "response"), "status");
+}
+
+function mapAxiosFailure(err: object, name: unknown): ErrorHandler {
   const fallback = "Error communicating with an external service";
   const response = read(err, "response");
   const status = read(response, "status");
@@ -90,7 +108,9 @@ function mapAxiosFailure(err: object): ErrorHandler {
   if (typeof status !== "number" || !errorCodes.has(status)) {
     return new ErrorHandler(fallback, 502, { cause: err });
   }
-  const message = readText(err, "message") ?? fallback;
+  // A JSON parser can quote the body in its message, so that text is not sent.
+  const own = name === "SyntaxError" ? undefined : readText(err, "message");
+  const message = own ?? fallback;
   const statusText = readText(response, "statusText");
   return new ErrorHandler(
     statusText ? `${message} (${statusText})` : message,
@@ -114,8 +134,15 @@ function keepOwnStatus(err: object): ErrorHandler {
   );
 }
 
-/** Picks the answer for a recognized `name`; other errors keep their own status. */
+/**
+ * Picks the answer for a failed axios call or a recognized `name`; other errors
+ * keep their own status.
+ */
 function mapByName(err: object, name: unknown): ErrorHandler {
+  if (isAxiosFailure(err, name)) {
+    return mapAxiosFailure(err, name);
+  }
+
   switch (name) {
     case "CastError": {
       const path = read(err, "path");
@@ -146,8 +173,6 @@ function mapByName(err: object, name: unknown): ErrorHandler {
         401,
         { cause: err }
       );
-    case "AxiosError":
-      return mapAxiosFailure(err);
     case "SyntaxError":
       return new ErrorHandler("Malformed JSON or invalid syntax", 400, {
         cause: err,
@@ -172,13 +197,21 @@ function mapByName(err: object, name: unknown): ErrorHandler {
  * Handles common error scenarios and maps them to appropriate `ErrorHandler` instances.
  * This function ensures consistent formatting for different error types.
  *
- * Errors without a recognized `name` keep their own status: a numeric
- * `statusCode` if present, otherwise a numeric `status`, otherwise 500.
+ * An `ErrorHandler`, subclass instances included, keeps its own status and
+ * message whatever its `name`.
+ *
+ * An axios error (named "AxiosError", or with `isAxiosError` set to `true`)
+ * answers with the upstream status if that is a known 4xx/5xx code, otherwise
+ * 502. Under a name other than "AxiosError", one to which the application
+ * assigned a status is handled like any other error.
+ *
+ * Any other error without a recognized `name` keeps its own status and message: a
+ * numeric `statusCode` if present, otherwise a numeric `status`, otherwise 500.
  * Codes outside the known 4xx/5xx table are normalized to 500 by `ErrorHandler`.
  *
- * Never throws: a property that cannot be read counts as missing. An error gets
- * a generic 500 if its `name` cannot be read, or if the message would be longer
- * than a string can be.
+ * Never throws: a property that cannot be read counts as missing. An error that
+ * is not an `ErrorHandler` gets a generic 500 if its `name` cannot be read, or if
+ * the message would be longer than a string can be.
  *
  * @param {any} err - The original error object.
  * @returns {ErrorHandler} - A standardized error object.
@@ -187,6 +220,10 @@ function mapByName(err: object, name: unknown): ErrorHandler {
 export const handleCommonErrors = (err: any): ErrorHandler => {
   if (!isObject(err)) {
     return new ErrorHandler("Unexpected error occurred", 500);
+  }
+
+  if (read(err, ERROR_HANDLER_BRAND) === true) {
+    return keepOwnStatus(err);
   }
 
   try {

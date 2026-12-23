@@ -1,4 +1,5 @@
 import { ErrorHandler, errorCodes } from "../src";
+import * as entry from "../src";
 import type { ErrorHandlerOptions } from "../src";
 
 describe("ErrorHandler", () => {
@@ -115,6 +116,32 @@ describe("ErrorHandler", () => {
       const err = new ErrorHandler("x", 999 as any, { cause: new Error("c") });
       expect(err.statusCode).toBe(500);
       expect(err.cause).toBeInstanceOf(Error);
+    });
+  });
+
+  describe("the mark that handleCommonErrors looks for", () => {
+    const BRAND = Symbol.for("@hiprax/errors:ErrorHandler");
+
+    it("is a fixed, hidden property of the prototype", () => {
+      expect(Object.getOwnPropertyDescriptor(ErrorHandler.prototype, BRAND)).toEqual({
+        value: true,
+        enumerable: false,
+        writable: false,
+        configurable: false,
+      });
+    });
+
+    it("reaches subclass instances without showing up on them", () => {
+      class NotFoundError extends ErrorHandler {}
+      const err = new NotFoundError("Missing", 404);
+
+      expect(Reflect.get(err, BRAND)).toBe(true);
+      expect(Object.getOwnPropertySymbols(err)).toEqual([]);
+      expect(Object.getOwnPropertySymbols({ ...err })).toEqual([]);
+    });
+
+    it("is not exported from the package entry", () => {
+      expect(Object.values(entry)).not.toContain(BRAND);
     });
   });
 

@@ -97,7 +97,7 @@ Express error middleware. Register it as the **last** middleware in your app.
 
 **Processing pipeline:**
 
-1. Normalizes the error via `handleCommonErrors` (by `err.name`)
+1. Normalizes the error via [`handleCommonErrors`](#handlecommonerrors)
 2. Maps well-known `err.code` values:
 
    | `err.code`             | Status | Message                               |
@@ -130,7 +130,7 @@ Express error middleware. Register it as the **last** middleware in your app.
 
 **Hardening behavior.** The middleware is defensive against hostile or malformed errors:
 
-- [`handleCommonErrors`](#handlecommonerrors) never throws. A value it cannot read (a getter that throws, or a revoked Proxy) counts as missing, and the rest of the error is still used. For example, an error with `statusCode` 404 whose `message` getter throws answers 404 with "Unhandled server error", and one without a numeric `statusCode` whose `status` getter throws answers 500 with its own message. An error object gets the generic 500 "Unexpected error occurred" only when its `name` cannot be read, or when the message would be longer than a JavaScript string can be.
+- [`handleCommonErrors`](#handlecommonerrors) never throws. A value it cannot read (a getter that throws, or a revoked Proxy) counts as missing, and the rest of the error is still used. For example, an error with `statusCode` 404 whose `message` getter throws answers 404 with "Unhandled server error", and one without a numeric `statusCode` whose `status` getter throws answers 500 with its own message. An error object gets the generic 500 "Unexpected error occurred" only when its `name` cannot be read and it is not an `ErrorHandler`, or when the message would be longer than a JavaScript string can be.
 - If `err.stack` cannot be read, the `stack` field (outside production) says "Stack trace unavailable".
 - If the JSON payload fails to serialize (circular references, `BigInt`, functions, symbols, etc.), the middleware retries with a sanitizing replacer that strips/normalizes the offending values.
 - If JSON serialization fails even after sanitization, it falls back to a plain-text response (`text/plain`) using the resolved status text so the client always receives *some* response.
@@ -157,7 +157,7 @@ app.use(createErrorMiddleware({ exposeServerErrors: false }));
 
 > Like the `stack` field, this redaction is production-gated: in development/test the real 5xx message is still shown so you can debug, and 4xx messages are never redacted.
 
-> **Redaction follows the resolved status.** Only a response whose final status is 500 or above is redacted, after the status has been resolved from `err.statusCode` / `err.status` (see [`handleCommonErrors`](#handlecommonerrors)) and from the `err.code` mappings. An error that carries a known 4xx `status` (one in the built-in status table) and no numeric `statusCode` therefore answers with its 4xx status and its own message, exactly like an error with the same numeric `statusCode`. For HTTP-client SDK errors such as Octokit's `RequestError` (whose `name` is `"HttpError"`), that message can include text from the upstream response body. In 0.7.1 and earlier such an error resolved to 500, so its message was redacted. A 5xx `status` is still redacted.
+> **Redaction follows the resolved status.** Only a response whose final status is 500 or above is redacted, after the status has been resolved from `err.statusCode` / `err.status` (see [`handleCommonErrors`](#handlecommonerrors)) and from the `err.code` mappings. An error that is not mapped by name or as an axios error, and that carries a known 4xx `status` (one in the built-in status table) and no numeric `statusCode`, therefore answers with its 4xx status and its own message, exactly like an error with the same numeric `statusCode`. For HTTP-client SDK errors such as Octokit's `RequestError` (whose `name` is `"HttpError"`), that message can include text from the upstream response body. In 0.7.1 and earlier such an error resolved to 500, so its message was redacted. A 5xx `status` is still redacted.
 
 ---
 
@@ -167,7 +167,7 @@ app.use(createErrorMiddleware({ exposeServerErrors: false }));
 handleCommonErrors(err: any): ErrorHandler
 ```
 
-Maps common library/framework errors to `ErrorHandler` instances by `err.name`:
+Maps common library/framework errors to `ErrorHandler` instances by `err.name`. Two kinds of error are recognized first, whatever their name: [your own error classes](#your-own-error-classes) and [errors from axios](#errors-from-axios).
 
 | `err.name`           | Status                  | Behavior                                                                                                           |
 |----------------------|-------------------------|--------------------------------------------------------------------------------------------------------------------|
@@ -176,7 +176,7 @@ Maps common library/framework errors to `ErrorHandler` instances by `err.name`:
 | `JsonWebTokenError`  | 401                     | Fixed JWT invalid/expired message                                                                                  |
 | `TokenExpiredError`  | 401                     | Fixed JWT invalid/expired message                                                                                  |
 | `NotBeforeError`     | 401                     | JWT used before its `nbf` ("not before") timestamp; same message as the other JWT cases                            |
-| `AxiosError`         | upstream status, else 502 | When `err.response.status` is a known HTTP error code, that status passes through (e.g. upstream 404 → 404). Otherwise falls back to status 502 with message "Error communicating with an external service". |
+| `AxiosError`, or any error with `isAxiosError: true` | upstream status, else 502 | When `err.response.status` is a known HTTP error code, that status passes through (e.g. upstream 404 → 404). Otherwise, for example after a network failure or a cancelled request, status 502 with message "Error communicating with an external service". A status you assigned yourself can win, see [Errors from axios](#errors-from-axios) |
 | `SyntaxError`        | 400                     | Malformed JSON or invalid syntax                                                                                   |
 | `AggregateError`     | 500                     | Joins `err.errors[*].message` with `; `; original `AggregateError` attached as `cause` for full chain traversal     |
 | `ZodError`           | 400                     | Joins `err.issues[*].message` (Zod)                                                                                |
@@ -184,9 +184,40 @@ Maps common library/framework errors to `ErrorHandler` instances by `err.name`:
 
 > **It never throws**, so it is safe to call on its own. A value it cannot read counts as missing, as described under [`errorMiddleware`](#errormiddleware). A thrown value that is not an object, such as a string or `null`, becomes a 500 "Unexpected error occurred".
 
-> **Status resolution for other errors.** For an error whose `name` is not in the table, a numeric `err.statusCode` wins, and `err.status` is then not read at all. Without one, a numeric `err.status` is used, following Express's own convention (the response status comes from `err.status` or `err.statusCode`). The precedence differs from Express's default error handler, which checks `err.status` first; here `statusCode` wins so that every error with a numeric `statusCode` resolves exactly as before. This is what makes express-jwt's `UnauthorizedError` (`status` 401) and passport's `AuthenticationError` (`status`, 401 by default), which set no `statusCode`, answer with that status instead of 500. HTTP-client SDK errors that carry the upstream status as a numeric `status`, such as Octokit's `RequestError` (whose `name` is `"HttpError"`), pass that status through too, just as `AxiosError` upstream statuses do. A non-numeric `status` (for example the string `"401"`), a code outside the table (for example 299), or a `status` getter that throws resolves to 500.
+> **Status resolution for other errors.** For an error that no named row of the table answers, a numeric `err.statusCode` wins, and `err.status` is then not read at all. Without one, a numeric `err.status` is used, following Express's own convention (the response status comes from `err.status` or `err.statusCode`). The precedence differs from Express's default error handler, which checks `err.status` first; here `statusCode` wins so that every error with a numeric `statusCode` resolves exactly as before. This is what makes express-jwt's `UnauthorizedError` (`status` 401) and passport's `AuthenticationError` (`status`, 401 by default), which set no `statusCode`, answer with that status instead of 500. HTTP-client SDK errors that carry the upstream status as a numeric `status`, such as Octokit's `RequestError` (whose `name` is `"HttpError"`), pass that status through too, just as `AxiosError` upstream statuses do. A non-numeric `status` (for example the string `"401"`), a code outside the table (for example 299), or a `status` getter that throws resolves to 500.
 
 > **Cause chain.** Every mapper branch above (and every `err.code` mapping in `errorMiddleware` — `ENOENT`, `11000`, `EBADCSRFTOKEN`, `ECONNREFUSED` / `ECONNRESET` / `ETIMEDOUT`) preserves the original error on `.cause`. Structured loggers (Pino's `err` serializer, Sentry, Node 22+ `console.error`, OpenTelemetry's `exception.cause`) walk this chain to surface the underlying library-specific error (e.g. the original Mongoose validation, Axios `response.data`, Zod `issues[*].path`). The JSON response body intentionally omits `cause` to avoid leaking upstream payloads — read it from the live `Error` instance via your logger of choice.
+
+#### Your own error classes
+
+An instance of `ErrorHandler` or of a subclass keeps its own status and message, whatever its `name`. A class that shares its name with a library error is therefore safe:
+
+```ts
+class ValidationError extends ErrorHandler {
+  constructor(message: string) {
+    super(message, 422);
+    this.name = "ValidationError";
+  }
+}
+
+throw new ValidationError("Email is taken"); // 422 "Email is taken", not a 400
+```
+
+This also works when an application loads both the ESM and the CommonJS build of this package. As for every other error, a code outside the known 4xx/5xx table becomes 500, and an `err.code` mapping in [`errorMiddleware`](#errormiddleware) still wins: the error above with `code: "ENOENT"` answers 404.
+
+#### Errors from axios
+
+axios gives an error the name of the failure it wraps: `"Error"` when a host name cannot be resolved, for example, or `"SyntaxError"` when axios is set to reject a response body that is not valid JSON (`responseType: "json"` with `transitional: { silentJSONParsing: false }`). Such an error is therefore recognized by `isAxiosError: true`. Its answer has status 502 and a generic message, which does not name an internal host, unless it carries a `response` with a known 4xx/5xx status. In that case the upstream status and the error's own message are used, followed by the upstream status text, except for a `"SyntaxError"`: the parser's text can quote the upstream body, so the message stays generic.
+
+- Outside production, the `stack` field still shows the original text, as it does for every error.
+- An `err.code` mapping in `errorMiddleware` still wins: a refused connection answers 502 "Upstream network error".
+- axios sets `isAxiosError` from version 0.19 on, and on cancelled requests from 0.27 on. Errors without it are handled like any other error.
+
+If you assign a status to an axios error that is not named `"AxiosError"`, it is handled like any other error: with that status and its own message, or by its own row if the table lists its name (a `"SyntaxError"` answers 400). A numeric `statusCode` counts as assigned, and so does a numeric `status` that differs from `err.response.status`, even if axios copied it from the failure it wraps. On an error named `"AxiosError"` an assigned status is not used. To choose the answer for any axios error, throw an `ErrorHandler` with the axios error as its `cause`:
+
+```ts
+throw new ErrorHandler("Billing is unavailable", 503, { cause: axiosError });
+```
 
 ---
 
@@ -483,7 +514,9 @@ the router receives a native promise; a harness test checks that the two really
 are different majors. `tests/errorMiddleware.integration.test.ts` runs against
 Express 5. `tests/errorMiddleware.majors.integration.test.ts` checks on both
 majors that an error response does not inherit the headers of the body the
-handler meant to send.
+handler meant to send, and that an application's own error class keeps its status
+and message. `tests/realLibraries.test.ts` maps errors that the real libraries
+raise; the axios ones come from calls that never leave the loopback interface.
 
 `npm run test:types` type-checks the whole `tests/`
 tree, including `tests/types/*.test-d.ts`, which asserts things no runtime test can
