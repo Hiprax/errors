@@ -108,7 +108,13 @@ Express error middleware. Register it as the **last** middleware in your app.
    | `"ECONNREFUSED"` / `"ECONNRESET"` / `"ETIMEDOUT"` | 502 | Upstream network error |
 
 3. Checks `res.headersSent` and, if so, delegates to Express's default error handler (`next(err)`) so the in-flight response is finalized cleanly.
-4. Responds with JSON:
+4. Resets what was already set on `res` for another body, by the failed handler or by earlier middleware, so the JSON error is not served as HTML, saved as a file or decoded as gzip:
+   - `Content-Type` becomes `application/json; charset=utf-8`. An `application/json` or `application/*+json` type, such as `application/problem+json`, is kept if its parameters, if any, are simple `name=value` pairs. One with a trailing semicolon, a comma, a tab or a backslash in it is replaced.
+   - `Transfer-Encoding`, `Trailer`, `Content-Encoding` and `Content-Disposition` are removed. So are `Content-Range`, except on a 416, and `ETag` and `Last-Modified`, except on 409, 412 and 428. Express may then add its own `ETag` for the error body.
+   - A custom `res.statusMessage` is cleared, so the reason phrase matches the error status.
+
+   Other headers are kept, including `Cache-Control`, `Content-Language`, cookies, and CORS and security headers.
+5. Responds with JSON:
 
 ```json
 {
@@ -474,7 +480,9 @@ its behavior cases against both supported majors, Express 4 (installed as the
 `express4` development alias) and Express 5, plus one Express 5-only check that
 the router receives a native promise; a harness test checks that the two really
 are different majors. `tests/errorMiddleware.integration.test.ts` runs against
-Express 5.
+Express 5. `tests/errorMiddleware.majors.integration.test.ts` checks on both
+majors that an error response does not inherit the headers of the body the
+handler meant to send.
 
 `npm run test:types` type-checks the whole `tests/`
 tree, including `tests/types/*.test-d.ts`, which asserts things no runtime test can

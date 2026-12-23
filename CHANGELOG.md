@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An error after `res.attachment()`, a preset `Content-Encoding`, `Content-Range`, `ETag` or `Last-Modified` no longer sends those headers with the JSON error, so it is not saved as a file, decoded as gzip or labelled with the original resource's validators. `Content-Range` stays on a 416, and the validators stay on 409, 412 and 428 (`src/errorMiddleware.ts`)
+- A `Trailer` header set before the error no longer hangs the request, and a `Transfer-Encoding` set before it is no longer sent together with a `Content-Length`, a combination clients can refuse to parse (`src/errorMiddleware.ts`)
+- The reason phrase now matches the error status. **Response change:** a custom `res.statusMessage` set before `errorMiddleware` runs is no longer sent (`src/errorMiddleware.ts`)
+
+### Security
+
+- `errorMiddleware` no longer sends its JSON error as HTML when an HTML type was already set, for example by `res.type("html")`, by `res.setHeader()` or by the HTML branch of `res.format()`. The message was not escaped, so user input in it could run as script (reflected XSS, CWE-79). The JSON error is now always sent with a JSON type: a plain `application/json` or `application/*+json` type you set is kept, and any other becomes `application/json; charset=utf-8`. Versions up to 0.8.1 are affected (`src/errorMiddleware.ts`)
+
 ## [0.8.1] - 2026-09-27
 
 ### Security

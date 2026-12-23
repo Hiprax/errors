@@ -810,4 +810,181 @@ describe("errorMiddleware", () => {
       expect(reads).toBe(1);
     });
   });
+
+  describe("stale response headers", () => {
+    const err = new ErrorHandler("Bad", 400);
+
+    /** `createRes()` plus the header methods a test wants to give it. */
+    function createResWith(
+      headerMethods: Partial<
+        Record<"getHeader" | "setHeader" | "removeHeader", jest.Mock>
+      >
+    ) {
+      return Object.assign(createRes(), headerMethods);
+    }
+
+    function throwing(message: string) {
+      return jest.fn(() => {
+        throw new Error(message);
+      });
+    }
+
+    /** What `createRes()` records, typed. */
+    function recorded(res: Response) {
+      return res as Response & {
+        code?: number;
+        body?: unknown;
+        sentContentType?: string;
+        sentText?: string;
+      };
+    }
+
+    /** The JSON body was sent with the error's status, not the text fallback. */
+    function expectJsonSent(res: Response): void {
+      const { code, body, sentContentType, sentText } = recorded(res);
+      expect(code).toBe(400);
+      expect(body).toMatchObject({
+        success: false,
+        message: "Bad",
+        statusCode: 400,
+        statusText: "Bad Request",
+      });
+      expect(sentContentType).toBeUndefined();
+      expect(sentText).toBeUndefined();
+    }
+
+    it("sends the JSON on a response without header methods", () => {
+      const res = createRes();
+      expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
+      expectJsonSent(res);
+    });
+
+    it("sets no type on a response without getHeader", () => {
+      const setHeader = jest.fn();
+      const res = createResWith({ setHeader });
+      errorMiddleware(err, req, res, next);
+      expect(setHeader).not.toHaveBeenCalled();
+      expectJsonSent(res);
+    });
+
+    it("sets the JSON type once when reading headers throws", () => {
+      const setHeader = jest.fn();
+      const removeHeader = jest.fn();
+      const res = createResWith({
+        getHeader: throwing("getHeader boom"),
+        setHeader,
+        removeHeader,
+      });
+      expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
+      expect(setHeader.mock.calls).toEqual([
+        ["Content-Type", "application/json; charset=utf-8"],
+      ]);
+      expect(removeHeader).not.toHaveBeenCalled();
+      expectJsonSent(res);
+    });
+
+    it("tries every stale header and sends the JSON when removing them throws", () => {
+      const removeHeader = throwing("removeHeader boom");
+      const setHeader = jest.fn();
+      const res = createResWith({
+        getHeader: jest.fn(() => "stale"),
+        setHeader,
+        removeHeader,
+      });
+      expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
+      // Which headers, not in which order.
+      expect(removeHeader.mock.calls.flat().sort()).toEqual([
+        "Content-Disposition",
+        "Content-Encoding",
+        "Content-Range",
+        "ETag",
+        "Last-Modified",
+        "Trailer",
+        "Transfer-Encoding",
+      ]);
+      expect(setHeader.mock.calls).toEqual([
+        ["Content-Type", "application/json; charset=utf-8"],
+      ]);
+      expectJsonSent(res);
+    });
+
+    it("sends the JSON when the type is a list and replacing it throws", () => {
+      const setHeader = throwing("setHeader boom");
+      const res = createResWith({
+        getHeader: jest.fn(() => ["application/json"]),
+        setHeader,
+        removeHeader: jest.fn(),
+      });
+      expect(() => errorMiddleware(err, req, res, next)).not.toThrow();
+      expect(setHeader.mock.calls).toEqual([
+        ["Content-Type", "application/json; charset=utf-8"],
+      ]);
+      expectJsonSent(res);
+    });
+
+    it("changes nothing on a response that has nothing stale", () => {
+      const setHeader = jest.fn();
+      const removeHeader = jest.fn();
+      const res = createResWith({
+        getHeader: jest.fn(() => undefined),
+        setHeader,
+        removeHeader,
+      });
+      errorMiddleware(err, { httpVersionMajor: 1 } as Request, res, next);
+      expect(removeHeader).not.toHaveBeenCalled();
+      expect(setHeader).not.toHaveBeenCalled();
+      expect(res).not.toHaveProperty("statusMessage");
+      expectJsonSent(res);
+    });
+
+    it("sends the JSON when the reason phrase cannot be changed", () => {
+      const writePhrase = throwing("statusMessage boom");
+      const res = Object.defineProperty(createRes(), "statusMessage", {
+        get: () => "Created",
+        set: writePhrase,
+      });
+      expect(() =>
+        errorMiddleware(err, { httpVersionMajor: 1 } as Request, res, next)
+      ).not.toThrow();
+      expect(writePhrase.mock.calls).toEqual([[""]]);
+      expectJsonSent(res);
+    });
+
+    it("never touches the reason phrase under HTTP/2", () => {
+      const readPhrase = jest.fn(() => "Created");
+      const writePhrase = jest.fn();
+      const res = Object.defineProperty(createRes(), "statusMessage", {
+        get: readPhrase,
+        set: writePhrase,
+      });
+      errorMiddleware(err, { httpVersionMajor: 2 } as Request, res, next);
+      expect(readPhrase).not.toHaveBeenCalled();
+      expect(writePhrase).not.toHaveBeenCalled();
+      expectJsonSent(res);
+    });
+
+    it("leaves the response alone when its headers are already sent", () => {
+      const getHeader = jest.fn(() => "text/html");
+      const setHeader = jest.fn();
+      const removeHeader = jest.fn();
+      const res = Object.assign(
+        createResWith({ getHeader, setHeader, removeHeader }),
+        { headersSent: true, statusMessage: "Created" }
+      );
+      const nextSpy = jest.fn();
+      errorMiddleware(
+        err,
+        { httpVersionMajor: 1 } as Request,
+        res,
+        nextSpy as unknown as NextFunction
+      );
+      expect(getHeader).not.toHaveBeenCalled();
+      expect(setHeader).not.toHaveBeenCalled();
+      expect(removeHeader).not.toHaveBeenCalled();
+      expect(res.statusMessage).toBe("Created");
+      expect(nextSpy).toHaveBeenCalledTimes(1);
+      expect(nextSpy.mock.calls[0][0]).toBe(err);
+      expect(recorded(res).body).toBeUndefined();
+    });
+  });
 });

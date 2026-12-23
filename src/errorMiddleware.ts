@@ -1,4 +1,4 @@
-import type { ErrorRequestHandler } from "express";
+import type { ErrorRequestHandler, Request, Response } from "express";
 import { handleCommonErrors } from "./handleCommonErrors";
 import ErrorHandler from "./ErrorHandler";
 
@@ -89,6 +89,84 @@ function createSafeReplacer(): (key: string, value: unknown) => unknown {
 }
 
 /**
+ * `application/json` or an `application/*+json` type, with or without simple
+ * parameters. Anything less plain is replaced: Express's parser can reject a
+ * trailing semicolon, a tab or a stray backslash, and then no JSON is sent at
+ * all, and a comma could start a second type.
+ */
+const JSON_CONTENT_TYPE =
+  /^application\/(?:[\w.!#$&^+-]+\+)?json *(?:; *[\w.+-]+ *= *(?:[\w.+-]+|"[^",\\\t]*") *)*$/i;
+
+/** Statuses that ask the client to retry against the current version. */
+const VERSION_CONFLICTS: readonly number[] = [409, 412, 428];
+
+/**
+ * Headers that describe or frame the body the failed handler meant to send,
+ * each with the statuses that still need it: `Content-Range` tells a 416 client
+ * the real size, and the validators name the current version. A leftover
+ * `Trailer` makes Node refuse to write the headers, so nothing would be sent.
+ */
+const STALE_BODY_HEADERS: ReadonlyArray<
+  readonly [name: string, keptOn: readonly number[]]
+> = [
+  ["Transfer-Encoding", []],
+  ["Trailer", []],
+  ["Content-Encoding", []],
+  ["Content-Disposition", []],
+  ["Content-Range", [416]],
+  ["ETag", VERSION_CONFLICTS],
+  ["Last-Modified", VERSION_CONFLICTS],
+];
+
+function attempt(action: () => void): void {
+  try {
+    action();
+  } catch {
+    /* A partial or hostile `res` must not stop the error response. */
+  }
+}
+
+/**
+ * Drops what the failed handler already set on `res` for its own body, so the
+ * JSON error is not served as HTML (CWE-79), as a download, or as gzip, and does
+ * not carry the reason phrase of another status. Language, cache, cookie, CORS
+ * and security headers are left alone.
+ */
+function resetStaleResponseState(
+  req: Request,
+  res: Response,
+  statusCode: number
+): void {
+  for (const [name, keptOn] of STALE_BODY_HEADERS) {
+    if (keptOn.includes(statusCode)) continue;
+    attempt(() => {
+      // Only when present: removing an absent `Transfer-Encoding` would switch
+      // off chunking for a middleware that compresses this response.
+      if (res.getHeader(name) !== undefined) res.removeHeader(name);
+    });
+  }
+
+  attempt(() => {
+    if (typeof res.getHeader !== "function") return;
+    let type: unknown;
+    try {
+      type = res.getHeader("Content-Type");
+    } catch {
+      type = null;
+    }
+    // Absent: `res.json()` sets the right one.
+    if (type === undefined) return;
+    if (typeof type === "string" && JSON_CONTENT_TYPE.test(type)) return;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+  });
+
+  attempt(() => {
+    // HTTP/2 has no reason phrase, and touching it there emits a warning.
+    if (req.httpVersionMajor < 2 && res.statusMessage) res.statusMessage = "";
+  });
+}
+
+/**
  * Build an Express error middleware with optional response hardening.
  *
  * The returned middleware intercepts errors thrown in the application,
@@ -119,7 +197,7 @@ export function createErrorMiddleware(
 ): ErrorRequestHandler {
   const exposeServerErrors = options.exposeServerErrors ?? true;
 
-  const middleware: ErrorRequestHandler = (err, _req, res, _next) => {
+  const middleware: ErrorRequestHandler = (err, req, res, _next) => {
     // Normalize to our ErrorHandler using common mappers. If the mapper itself
     // throws (e.g. a hostile error whose `.message` getter throws while the
     // mapper inspects it), fall back to a generic 500 so the middleware can
@@ -262,6 +340,8 @@ export function createErrorMiddleware(
         payload.stack = safeStack;
       }
     }
+
+    resetStaleResponseState(req, res, error.statusCode);
 
     // Send the response. Guard against res.json throwing (monkey-patched res,
     // payload that fails to serialize, etc.) by retrying with a sanitized
