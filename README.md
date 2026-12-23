@@ -459,9 +459,10 @@ Declare at most three parameters, and read the value from `req.params`, because 
 wrapper does not pass it on. A callback with four parameters cannot work: the wrapper then
 reads `next` from the fourth argument, where Express passes the value. The callback never
 runs, and the request gets no answer. TypeScript in strict mode reports such a callback
-when you pass it to `catchAsync`, unless its parameters are `any`. It does not report a
-four-parameter method of a decorated controller. There, and in JavaScript, the only sign
-is the `HIPRAX_ERRORS_NO_NEXT` warning described below.
+when you pass it to `catchAsync`, unless its fourth parameter is optional (`id?: string`)
+or its parameters are `any`. It does not report a four-parameter method of a decorated
+controller. In these cases, and in JavaScript, the only sign is the
+`HIPRAX_ERRORS_NO_NEXT` warning described below.
 
 The `String()` is for TypeScript: with current Express 5 types, `req.params.id` is
 `string | string[]` in this callback. Do not annotate `req` as `Request<{ id: string }>`
