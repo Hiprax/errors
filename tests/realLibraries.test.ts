@@ -312,6 +312,29 @@ describe("handleCommonErrors with errors from axios", () => {
     });
   });
 
+  it("adds the upstream status text when the body of an upstream 404 cannot be decompressed", async () => {
+    const upstream = createServer((_req, res) => {
+      res.writeHead(404, { "Content-Encoding": "gzip" });
+      res.end("not gzip");
+    });
+
+    await withServer(upstream, async (origin) => {
+      const error = await failedGet(origin);
+
+      // axios keeps the name and code of the zlib error and attaches the response.
+      expect(error).toMatchObject({
+        name: "Error",
+        isAxiosError: true,
+        code: "Z_DATA_ERROR",
+        status: 404,
+        response: { status: 404, statusText: "Not Found" },
+      });
+      const { message } = error as AxiosError;
+      expect(message).not.toBe("");
+      expectMapped(error, 404, `${message} (Not Found)`);
+    });
+  });
+
   /** Answers every connection with bytes that are not HTTP. */
   function createGarbageServer(): Server {
     return createNetServer((socket) => {
