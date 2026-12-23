@@ -13,6 +13,7 @@ jobs:
   test:
     name: Test on Node ${{ matrix.node-version }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     permissions:
       contents: read
@@ -25,6 +26,7 @@ jobs:
           - 20.x
           - 22.x
           - 24.x
+          - 26.x
 
     steps:
       - name: Checkout repository

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Node 26 is now part of the CI matrix (`.github/workflows/ci.yml`)
+
 ### Changed
 
 - **Response change:** an error raised by axios is now recognized by `isAxiosError: true`, not only by the name "AxiosError", because axios gives an error the name of the failure it wraps. Without a known 4xx/5xx upstream status, for example after a network failure, a malformed response or a cancelled request, it answers 502 with a generic message. Before, it usually answered 500 with its own message, which could name an internal host. The `err.code` mappings of `errorMiddleware` still win. An error with a name other than "AxiosError" that has a numeric `statusCode`, or a numeric `status` that differs from the upstream one, answers as before (`src/handleCommonErrors.ts`)
