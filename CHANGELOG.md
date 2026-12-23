@@ -10,6 +10,7 @@
 - **Response change:** an `ErrorHandler`, subclass instances included, whose `name` matches a library error, such as `ValidationError`, keeps its own status and message instead of getting the answer for that library, for example 400 (`src/ErrorHandler.ts`, `src/handleCommonErrors.ts`)
 - **Response change:** a validation error from Joi or Yup answers 400 with the texts of the failed fields instead of the fixed "Validation error". These texts can quote the rejected value. For Joi they come from `err.details`; its `err.message` is never used as the message, because `Joi.assert` replaces it with a dump of the whole validated object (`src/handleCommonErrors.ts`)
 - **Response change:** any other error named `ValidationError` that is not an `ErrorHandler` now also sends the plain strings in an `errors` array and, if `err.errors` has no usable entry, its own `message` instead of the fixed "Validation error". Its status is 400, so `exposeServerErrors: false` does not redact it. If `errors` is an object other than an array, as in a Mongoose error, the answer is the same as before (`src/handleCommonErrors.ts`)
+- A `catchAsync` wrapper called without a `next` function still does nothing, but the first such call of each wrapper now emits a process warning (code `HIPRAX_ERRORS_NO_NEXT`) naming the function. Expect it from code that calls a decorated method without `next`, unit tests included (`src/catchAsync.ts`)
 
 ### Fixed
 
@@ -17,6 +18,7 @@
 - **Response change:** a `CastError` without a usable `path` now says "Invalid unknown" instead of "Invalid undefined", "Invalid null" or "Invalid" with nothing after it (`src/handleCommonErrors.ts`)
 - A duplicate-key error (`code: 11000`) whose field list only just fits in a JavaScript string, without room for the rest of the message, no longer makes `errorMiddleware` throw. It answers 400 with the field list `unknown`, and if the headers were already sent, the original error reaches `next` (`src/errorMiddleware.ts`)
 - **Response change:** an error from Zod Mini or `zod/v4/core` (named `$ZodError`) answers 400 with the messages of its issues, like a `ZodError`. Before, it answered 500 with a raw JSON dump of the issues, unless `exposeServerErrors: false` redacted it or the application had assigned a status, which is no longer used (`src/handleCommonErrors.ts`)
+- `@catchAsync` no longer overrides a getter, or a property that is not a function, of a nearer parent class with a farther parent's method of the same name. If such a getter returns a function, that function now runs instead of the farther method. It is not wrapped, so on Express 4 its rejected promise does not reach `next` (an unhandled rejection); wrap it with `catchAsync` inside the getter (`src/catchAsync.ts`)
 
 ### Security
 

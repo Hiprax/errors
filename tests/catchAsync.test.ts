@@ -1,6 +1,21 @@
 import { Request, Response, NextFunction } from "express";
 import { catchAsync } from "../src";
 
+/**
+ * Replaces `process.emitWarning` while `run` executes, so that a test can
+ * assert the warnings and none of them reaches the test output.
+ */
+const withEmitWarningSpy = (run: (emitWarning: jest.SpyInstance) => void): void => {
+  const emitWarning = jest
+    .spyOn(process, "emitWarning")
+    .mockImplementation(() => {});
+  try {
+    run(emitWarning);
+  } finally {
+    emitWarning.mockRestore();
+  }
+};
+
 describe("catchAsync", () => {
   let mockReq: Partial<Request>;
   let mockRes: Partial<Response>;
@@ -148,9 +163,17 @@ describe("catchAsync", () => {
         }
       );
 
-      // Call with a non-function as the last argument
-      const result = (handler as any)(mockReq, mockRes, "not-a-function");
-      expect(result).toBeUndefined();
+      withEmitWarningSpy((emitWarning) => {
+        // Call with a non-function where `next` belongs
+        const result = (handler as any)(mockReq, mockRes, "not-a-function");
+        expect(result).toBeUndefined();
+        expect(mockRes.json).not.toHaveBeenCalled();
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+        expect(emitWarning).toHaveBeenCalledWith(
+          expect.stringContaining("argument 3"),
+          { code: "HIPRAX_ERRORS_NO_NEXT" }
+        );
+      });
     });
 
     it("should default function name to 'handler' for anonymous arrow functions", () => {
@@ -216,20 +239,32 @@ describe("catchAsync", () => {
     });
 
     it("should safely handle wrapped methods called without a next function (e.g. mutual calls)", () => {
+      const ran = jest.fn();
       @catchAsync
       class TestController {
         method1() {
+          ran("method1");
           return this.method2();
         }
         method2() {
+          ran("method2");
           return "result";
         }
       }
 
       const controller = new TestController();
-      // Wrapped methods called without next() as last arg return undefined
-      const result = controller.method1();
-      expect(result).toBeUndefined();
+      withEmitWarningSpy((emitWarning) => {
+        // Wrapped methods called without next return undefined
+        const result = controller.method1();
+        expect(result).toBeUndefined();
+        expect(ran).not.toHaveBeenCalled();
+        // One warning only: method1 did not run, so it never called method2.
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+        expect(emitWarning).toHaveBeenCalledWith(
+          expect.stringContaining('"method1"'),
+          { code: "HIPRAX_ERRORS_NO_NEXT" }
+        );
+      });
     });
 
     it("should skip getter properties on prototype and leave them functional", () => {
@@ -299,6 +334,198 @@ describe("catchAsync", () => {
       );
       expect(mockNext).toHaveBeenCalledTimes(1);
       expect((mockNext.mock.calls[0][0] as Error).message).toBe("boom");
+    });
+  });
+
+  describe("Calls without a next function", () => {
+    // The wrapper reads `next` from a fixed position: argument 3, or argument 4
+    // for a handler that declares four or more. Without a function there it does
+    // not run the handler, and says so once in a process warning.
+    type LooseCall = (...args: unknown[]) => unknown;
+    const NO_NEXT = { code: "HIPRAX_ERRORS_NO_NEXT" };
+
+    it("does not run the handler, returns undefined and warns only for the first of two calls", () => {
+      withEmitWarningSpy((emitWarning) => {
+        const ran = jest.fn();
+        const handler = catchAsync(function loadUser(
+          _req: Request,
+          _res: Response,
+          _next: NextFunction
+        ) {
+          ran();
+          return "loaded";
+        }) as LooseCall;
+
+        expect(handler(mockReq, mockRes)).toBeUndefined();
+        expect(handler(mockReq, mockRes)).toBeUndefined();
+
+        expect(ran).not.toHaveBeenCalled();
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+        expect(emitWarning).toHaveBeenCalledWith(
+          expect.stringMatching(/"loadUser" was not run.*\bargument 3\b/),
+          NO_NEXT
+        );
+      });
+    });
+
+    it("runs neither a decorated save(id, cb) nor its callback, because next is argument 3 and not the last argument", () => {
+      withEmitWarningSpy((emitWarning) => {
+        const ran = jest.fn();
+        const cb = jest.fn();
+        @catchAsync
+        class Store {
+          save(_id: string, done: () => void) {
+            ran();
+            done();
+          }
+        }
+
+        expect(new Store().save("42", cb)).toBeUndefined();
+
+        expect(ran).not.toHaveBeenCalled();
+        expect(cb).not.toHaveBeenCalled();
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+        expect(emitWarning).toHaveBeenCalledWith(
+          expect.stringMatching(/"save" was not run.*\bargument 3\b/),
+          NO_NEXT
+        );
+      });
+    });
+
+    it("names argument 4 for a handler that declares four parameters", () => {
+      withEmitWarningSpy((emitWarning) => {
+        const ran = jest.fn();
+        const handler = catchAsync(function onError(
+          _err: Error,
+          _req: Request,
+          _res: Response,
+          _next: NextFunction
+        ) {
+          ran();
+        }) as LooseCall;
+
+        // A function in third position is not `next` for this handler.
+        expect(handler(new Error("boom"), mockReq, mockNext, "not-a-function")).toBeUndefined();
+
+        expect(ran).not.toHaveBeenCalled();
+        expect(mockNext).not.toHaveBeenCalled();
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+        expect(emitWarning).toHaveBeenCalledWith(
+          expect.stringMatching(/"onError" was not run.*\bargument 4\b/),
+          NO_NEXT
+        );
+        // Express calls an app.param callback as (req, res, next, value), so one
+        // that declares four parameters ends here and its request hangs. The
+        // warning is the only clue and has to name that case.
+        expect(emitWarning.mock.calls[0][0]).toContain(
+          "declare at most three parameters in an app.param callback"
+        );
+      });
+    });
+
+    it("calls a function without a name \"handler\"", () => {
+      withEmitWarningSpy((emitWarning) => {
+        const ran = jest.fn();
+        const unnamed = (() => () => {
+          ran();
+        })();
+        expect(unnamed.name).toBe("");
+
+        expect((catchAsync(unnamed) as LooseCall)()).toBeUndefined();
+
+        expect(ran).not.toHaveBeenCalled();
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+        expect(emitWarning).toHaveBeenCalledWith(
+          expect.stringContaining('"handler" was not run'),
+          NO_NEXT
+        );
+      });
+    });
+
+    it("warns once for each wrapper, even when two wrap the same function", () => {
+      withEmitWarningSpy((emitWarning) => {
+        const ran = jest.fn();
+        const source = function audit() {
+          ran();
+        };
+        const first = catchAsync(source) as LooseCall;
+        const second = catchAsync(source) as LooseCall;
+
+        first();
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+        second();
+        expect(emitWarning).toHaveBeenCalledTimes(2);
+        first();
+        second();
+        expect(emitWarning).toHaveBeenCalledTimes(2);
+        expect(ran).not.toHaveBeenCalled();
+      });
+    });
+
+    it("never warns for a call with next, and still runs such a call after a skipped one", () => {
+      withEmitWarningSpy((emitWarning) => {
+        const handler = catchAsync(
+          (_req: Request, _res: Response, _next: NextFunction) => "ran"
+        );
+
+        expect(handler(mockReq as Request, mockRes as Response, mockNext)).toBe("ran");
+        expect(emitWarning).not.toHaveBeenCalled();
+
+        expect((handler as LooseCall)(mockReq, mockRes)).toBeUndefined();
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+
+        expect(handler(mockReq as Request, mockRes as Response, mockNext)).toBe("ran");
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+        expect(mockNext).not.toHaveBeenCalled();
+      });
+    });
+
+    it("still returns undefined when process.emitWarning throws", () => {
+      withEmitWarningSpy((emitWarning) => {
+        emitWarning.mockImplementation(() => {
+          throw new Error("warnings are broken");
+        });
+        const ran = jest.fn();
+        const handler = catchAsync(() => {
+          ran();
+        }) as LooseCall;
+
+        expect(handler(mockReq, mockRes)).toBeUndefined();
+
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+        expect(ran).not.toHaveBeenCalled();
+      });
+    });
+
+    it("still returns undefined when the name of the function cannot be read", () => {
+      withEmitWarningSpy(() => {
+        const ran = jest.fn();
+        const source = () => {
+          ran();
+        };
+        Object.defineProperty(source, "name", {
+          get: () => {
+            throw new Error("name is broken");
+          },
+        });
+
+        expect((catchAsync(source) as LooseCall)(mockReq, mockRes)).toBeUndefined();
+
+        expect(ran).not.toHaveBeenCalled();
+      });
+    });
+
+    it("never puts an argument value into the warning", () => {
+      withEmitWarningSpy((emitWarning) => {
+        const handler = catchAsync(function login() {}) as LooseCall;
+
+        handler("secret-id", { password: "secret-password" }, "secret-token");
+
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+        const everything = JSON.stringify(emitWarning.mock.calls);
+        expect(everything).toContain("login");
+        expect(everything).not.toContain("secret");
+      });
     });
   });
 
@@ -726,6 +953,119 @@ describe("catchAsync", () => {
       expect(childOwn).toBeDefined();
       expect(parentOwn).toBeDefined();
       expect(childOwn!.value).not.toBe(parentOwn!.value);
+    });
+  });
+
+  describe("Names that a nearer class already defines", () => {
+    // Far defines the methods, Near extends it, Leaf extends Near and is the
+    // class that gets wrapped. The nearer definition is added with
+    // `Object.defineProperty`, because TypeScript rejects a getter that
+    // overrides a method (TS2423). JavaScript allows it, and a method decorator
+    // that replaces a method with a getter produces the same prototype.
+    const buildChain = (nearer?: PropertyDescriptor) => {
+      const farRan = jest.fn();
+      class Far {
+        async shared(_req: Request, _res: Response, _next: NextFunction) {
+          farRan();
+        }
+        async onlyFar(_req: Request, _res: Response, _next: NextFunction) {
+          throw new Error("far boom");
+        }
+      }
+      class Near extends Far {}
+      if (nearer) {
+        Object.defineProperty(Near.prototype, "shared", {
+          ...nearer,
+          configurable: true,
+        });
+      }
+      class Leaf extends Near {}
+      return { Far, Near, Leaf, farRan };
+    };
+
+    it.each<[string, PropertyDescriptor, unknown]>([
+      ["a getter", { get: () => 1 }, 1],
+      ["a setter without a getter", { set: () => {} }, undefined],
+      ["a data property", { value: "1.0", writable: true }, "1.0"],
+      ["a data property that holds undefined", { value: undefined }, undefined],
+    ])(
+      "never replaces %s with the method of the same name from a farther class",
+      async (_kind, nearer, expected) => {
+        const { Far, Near, Leaf } = buildChain(nearer);
+        const farBefore = Object.getOwnPropertyDescriptors(Far.prototype);
+        const nearBefore = Object.getOwnPropertyDescriptors(Near.prototype);
+        // What plain property lookup gives before the class is wrapped.
+        expect(Reflect.get(new Leaf(), "shared")).toBe(expected);
+
+        catchAsync(Leaf);
+
+        expect(Reflect.get(new Leaf(), "shared")).toBe(expected);
+        expect(Object.hasOwn(Leaf.prototype, "shared")).toBe(false);
+        expect(Object.getOwnPropertyDescriptors(Far.prototype)).toEqual(farBefore);
+        expect(Object.getOwnPropertyDescriptors(Near.prototype)).toEqual(nearBefore);
+
+        // A method that only the farther class defines is still wrapped.
+        expect(Object.hasOwn(Leaf.prototype, "onlyFar")).toBe(true);
+        await expect(
+          new Leaf().onlyFar(mockReq as Request, mockRes as Response, mockNext)
+        ).resolves.toBeUndefined();
+        expect(mockNext).toHaveBeenCalledTimes(1);
+        expect((mockNext.mock.calls[0][0] as Error).message).toBe("far boom");
+      }
+    );
+
+    it("wraps the nearer of two methods with the same name, never the farther one", async () => {
+      const { Leaf, farRan } = buildChain({
+        value: async () => {
+          throw new Error("near boom");
+        },
+        writable: true,
+      });
+
+      catchAsync(Leaf);
+
+      await expect(
+        new Leaf().shared(mockReq as Request, mockRes as Response, mockNext)
+      ).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      expect((mockNext.mock.calls[0][0] as Error).message).toBe("near boom");
+      expect(farRan).not.toHaveBeenCalled();
+    });
+
+    it("finds the nearer definition several levels up and below a decorated class", () => {
+      class Far {
+        async shared(_req: Request, _res: Response, _next: NextFunction) {}
+      }
+      @catchAsync
+      class Decorated extends Far {}
+      class Near extends Decorated {}
+      Object.defineProperty(Near.prototype, "shared", {
+        get: () => 1,
+        configurable: true,
+      });
+      class Between extends Near {}
+      class Leaf extends Between {}
+      // The decorated class got its own wrapped copy, which Near's getter hides.
+      expect(Object.hasOwn(Decorated.prototype, "shared")).toBe(true);
+
+      catchAsync(Leaf);
+
+      expect(Reflect.get(new Leaf(), "shared")).toBe(1);
+      expect(Object.hasOwn(Leaf.prototype, "shared")).toBe(false);
+    });
+
+    it("keeps a getter that the wrapped class itself defines", () => {
+      const { Leaf } = buildChain();
+      Object.defineProperty(Leaf.prototype, "shared", {
+        get: () => 1,
+        configurable: true,
+      });
+      const before = Object.getOwnPropertyDescriptor(Leaf.prototype, "shared");
+
+      catchAsync(Leaf);
+
+      expect(Reflect.get(new Leaf(), "shared")).toBe(1);
+      expect(Object.getOwnPropertyDescriptor(Leaf.prototype, "shared")).toEqual(before);
     });
   });
 
@@ -1217,17 +1557,24 @@ describe("catchAsync", () => {
       expect(handler.length).toBe(3);
 
       // Invoked the way Express calls a length-4 error handler, the 4th argument
-      // is dropped by the 3-param wrapper, so the last argument it sees is `res`,
-      // which is not a function: the handler is never called.
-      const result = (handler as unknown as (...a: unknown[]) => unknown)(
-        new Error("boom"),
-        mockReq as Request,
-        mockRes as Response,
-        mockNext
-      );
-      expect(result).toBeUndefined();
-      expect(spy).not.toHaveBeenCalled();
-      expect(mockNext).not.toHaveBeenCalled();
+      // is dropped by the 3-param wrapper, which reads `next` from argument 3.
+      // That is `res`, not a function: the handler is never called.
+      withEmitWarningSpy((emitWarning) => {
+        const result = (handler as unknown as (...a: unknown[]) => unknown)(
+          new Error("boom"),
+          mockReq as Request,
+          mockRes as Response,
+          mockNext
+        );
+        expect(result).toBeUndefined();
+        expect(spy).not.toHaveBeenCalled();
+        expect(mockNext).not.toHaveBeenCalled();
+        expect(emitWarning).toHaveBeenCalledTimes(1);
+        expect(emitWarning).toHaveBeenCalledWith(
+          expect.stringMatching(/"inputFn".*\bargument 3\b/),
+          { code: "HIPRAX_ERRORS_NO_NEXT" }
+        );
+      });
     });
   });
 
@@ -1280,9 +1627,9 @@ describe("catchAsync", () => {
     });
 
     it("does not shadow a parent method when the child overrides it with the same name", async () => {
-      // Locks the `if (targetPrototype.hasOwnProperty(key)) continue;`
-      // branch in the parent-walk loop. Without it, a child override would
-      // be replaced by a wrapped copy of the parent method.
+      // The parent walk starts with the child's own names marked as defined
+      // (`seenNames`). Without that, a child override would be replaced by a
+      // wrapped copy of the parent method.
       class Parent {
         async shared(_req: Request, _res: Response, _next: NextFunction) {
           return "parent-shared";

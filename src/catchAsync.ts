@@ -146,6 +146,24 @@ function markWrapped(value: object): void {
 }
 
 /**
+ * Warns that a wrapped function was called without `next` and so did not run.
+ *
+ * @param fn The original function.
+ * @param position The 1-based position the wrapper reads `next` from.
+ */
+function warnNotRun(fn: Function, position: number): void {
+  try {
+    process.emitWarning(
+      `catchAsync: "${fn.name || "handler"}" was not run, because argument ${position} is not a next function. Keep helpers that you call directly unwrapped (for example as #private methods), and declare at most three parameters in an app.param callback.`,
+      { code: "HIPRAX_ERRORS_NO_NEXT" }
+    );
+  } catch {
+    // An unreadable `fn.name`, or a missing or replaced `process.emitWarning`,
+    // must not change the wrapper's result.
+  }
+}
+
+/**
  * Checks if a value is a function.
  * @param fn The value to check.
  * @returns True if the value is a function, false otherwise.
@@ -230,13 +248,20 @@ function wrapHandler<Fn extends InternalHandler>(fn: Fn): Fn {
     return fn;
   }
 
+  let warnedAboutNext = false;
+
   const createInvoker = () => {
     return function invoke(this: unknown, ...args: unknown[]) {
       let hasCalledNext = false;
       const maybeNext = args[args.length - 1];
       if (!isFunction(maybeNext)) {
         // If there is no valid next function (e.g., method invoked directly),
-        // do nothing to avoid throwing and to prevent accidental recursion.
+        // do not run the handler, to avoid throwing and to prevent accidental
+        // recursion, and say so once.
+        if (!warnedAboutNext) {
+          warnedAboutNext = true;
+          warnNotRun(fn, args.length);
+        }
         return undefined;
       }
       const next = maybeNext as NextFunction;
@@ -266,8 +291,9 @@ function wrapHandler<Fn extends InternalHandler>(fn: Fn): Fn {
                 wrappedNext(errorToPass);
               } catch {
                 // Contain a synchronously-throwing next() so it cannot become
-                // an unhandled rejection (Express 4 does not await middleware returns);
-                // mirrors the sync path.
+                // an unhandled rejection (Express 4 does not await middleware
+                // returns). The synchronous path below lets such a throw
+                // propagate instead, because its caller is still on the stack.
               }
             }
             return undefined;
@@ -357,6 +383,9 @@ function wrapHandler<Fn extends InternalHandler>(fn: Fn): Fn {
  *    the decorated child's prototype, where it shadows the inherited method.
  *    This keeps the parent class — and any sibling subclasses sharing it —
  *    untouched.
+ *  - Only the nearest definition of a name counts, as in plain property lookup.
+ *    A getter, setter or data property in a nearer class hides a method of the
+ *    same name in a farther one, so that method is not installed on the child.
  *
  * @param constructor The class constructor function.
  * @returns The same constructor function, with methods modified.
@@ -377,7 +406,7 @@ function wrapControllerClass<T extends new (...args: any[]) => any>(
     return constructor;
   }
 
-  // Idempotence guard: re-decorating the same class is a no-op (Task 10).
+  // Idempotence guard: re-decorating the same class is a no-op.
   if (isAlreadyWrapped(constructor)) {
     return constructor;
   }
@@ -405,6 +434,10 @@ function wrapControllerClass<T extends new (...args: any[]) => any>(
   // back on themselves; it is per-decoration, not a global "I touched this
   // prototype" guard, so unrelated decorations do not interfere.
   const visitedParents = new WeakSet<object>();
+  // Names a nearer prototype already defines, whatever their kind: an accessor
+  // or a data property there hides the farther method, exactly as in plain
+  // property lookup.
+  const seenNames = new Set<string>(ownNames);
   let parentPrototype: object | null = Object.getPrototypeOf(targetPrototype);
 
   while (
@@ -417,9 +450,9 @@ function wrapControllerClass<T extends new (...args: any[]) => any>(
     const parentNames = Object.getOwnPropertyNames(parentPrototype);
     for (const key of parentNames) {
       if (key === "constructor") continue;
-      // Don't shadow if the child (or a closer ancestor we already shadowed
-      // onto the child) already has its own descriptor for this key.
-      if (Object.prototype.hasOwnProperty.call(targetPrototype, key)) continue;
+      // Don't shadow a name the child or a nearer ancestor already defines.
+      if (seenNames.has(key)) continue;
+      seenNames.add(key);
 
       const descriptor = Object.getOwnPropertyDescriptor(
         parentPrototype,
@@ -444,7 +477,7 @@ function wrapControllerClass<T extends new (...args: any[]) => any>(
     parentPrototype = Object.getPrototypeOf(parentPrototype);
   }
 
-  // Tag the constructor so re-decorating becomes a no-op (Task 10).
+  // Tag the constructor so re-decorating becomes a no-op.
   markWrapped(constructor);
 
   return constructor;
@@ -469,11 +502,12 @@ function wrapControllerClass<T extends new (...args: any[]) => any>(
  *
  * Accepts a handler declaring zero to three parameters and returns one that
  * declares all three. This is deliberate rather than an echo of the argument:
- * the wrapper is built with three parameters and reads `next` from the last
- * positional argument on every branch, so a handler wrapped from a two-parameter
- * source still requires `next` at runtime. Calling the result with two
- * arguments is a no-op that never invokes the handler, and is now a compile
- * error.
+ * the wrapper is built with three parameters and reads `next` from its third
+ * argument (the fourth for a handler that declares four or more), so a handler
+ * wrapped from a two-parameter source still requires `next` at runtime. Calling
+ * the result with two arguments is a compile error. At runtime such a call never
+ * invokes the handler; the first one emits a process warning with code
+ * `HIPRAX_ERRORS_NO_NEXT`.
  *
  * `Request` / `Response` type arguments are preserved, so
  * `catchAsync(async (req: Request<{ id: string }>, res) => ...)` yields a
@@ -536,8 +570,8 @@ export function catchAsync<
 
 /**
  * Use as a legacy / experimental (TS `experimentalDecorators: true`) class
- * decorator to wrap all own methods on the prototype of an Express controller
- * class. This overload also covers the manual call-site
+ * decorator to wrap the prototype methods of an Express controller class,
+ * inherited ones included. This overload also covers the manual call-site
  * `catchAsync(MyClass)`.
  *
  * The class type is echoed unchanged. That is truthful about the *constructor*,
@@ -546,16 +580,18 @@ export function catchAsync<
  *
  * KNOWN LIMITATION. Decorated prototype methods keep their originally declared
  * signatures, while at runtime each is replaced by a 3- or 4-parameter wrapper
- * that reads `next` from the last positional argument. So for a method declaring
- * `(req, res)`, calling `controller.method(req, res, next)` is a compile error
- * even though it is the only call that works, and `controller.method(req, res)`
- * compiles while being a no-op that never runs the method body. This is the same
- * defect the function overloads fixed, and it is **not** fixable here: a class
- * decorator must return a type assignable to the class it decorates under both
- * decorator dialects, and a method type with more parameters is not assignable
- * to one with fewer. Wrap individual handlers with `catchAsync(fn)` instead of
- * decorating the class when call-site type safety matters, or only ever hand the
- * methods to Express rather than calling them directly.
+ * that reads `next` from its third argument (the fourth for a handler that
+ * declares four or more). So for a method declaring `(req, res)`, calling
+ * `controller.method(req, res, next)` is a compile error even though it is the
+ * only call that works, and `controller.method(req, res)` compiles while being a
+ * no-op that never runs the method body; only the first such call emits a
+ * process warning. This is the same defect the function overloads fixed, and it
+ * is **not** fixable here: a class decorator must return a type assignable to
+ * the class it decorates under both decorator dialects, and a method type with
+ * more parameters is not assignable to one with fewer. Wrap individual handlers
+ * with `catchAsync(fn)` instead of decorating the class when call-site type
+ * safety matters, or only ever hand the methods to Express rather than calling
+ * them directly.
  *
  * @example
  * import { Request, Response } from 'express';

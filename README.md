@@ -270,9 +270,9 @@ Dual-purpose utility:
 - **Class decorator** — wraps all prototype methods (including inherited) of an Express controller class.
 
 The wrapper returns a handler that declares **all three** parameters even when the
-handler you pass in declares fewer, because the wrapper reads `next` from the last
-positional argument on every branch. `Request` and `Response` type arguments survive
-the wrapping, so typed route params keep working:
+handler you pass in declares fewer, because the wrapper reads `next` from its third
+argument (the fourth for a handler that declares four or more). `Request` and
+`Response` type arguments survive the wrapping, so typed route params keep working:
 
 ```ts
 import type { Request, Response } from "express";
@@ -345,28 +345,44 @@ on the decorated subclass without mutating parents).
   `[[Prototype]]` is a wrapped handler, does not, so passing it to `catchAsync`
   wraps it.
 
-- **Manual invocation requires `next`.** Wrapped handlers rely on the last
-  positional argument being Express's `next` callback. If it is missing or is not
-  a function, the wrapper returns `undefined` and **never calls your handler at
-  all**. Calling a wrapped request handler with two arguments is now a compile
-  error, so the type system catches this; a wrapped *controller method* invoked
-  directly (e.g. `controller.method(req, res)`) can still hit it via the
-  prototype, so in unit tests either pass a `jest.fn()` as `next` or call the
-  original undecorated function.
+- **Manual invocation requires `next`.** The wrapper reads `next` from a fixed
+  position, not from the last argument you pass: the third argument, or the fourth
+  for a handler that declares four or more parameters (counted as in `fn.length`:
+  only those before the first default value or rest parameter). If there is no
+  function in that position, the wrapper returns `undefined` and **never calls your
+  handler at all**. The first skipped call of each wrapper prints one process
+  warning with code `HIPRAX_ERRORS_NO_NEXT`, which names the function; run Node with
+  `--trace-warnings` to see where the call was made. Calling a wrapped request
+  handler with two arguments is a compile error, so the type system catches this; a
+  wrapped *controller method* invoked directly (e.g. `controller.method(req, res)`)
+  can still hit it via the prototype, so in unit tests either pass a `jest.fn()` as
+  `next` or call the original undecorated function.
+
+  This also applies to helper methods of a decorated controller that you call
+  yourself, except those the decorator does not wrap, such as `#private` and static
+  methods. For a method that declares up to three parameters:
+
+  - `this.save(id, cb)` does nothing. There is no third argument, so neither `save`
+    nor `cb` runs.
+  - `this.each(list, opts, cb)` runs with `cb` as `next`. Only the first call of
+    `cb` goes through. An error from `each` is not thrown to the caller: it goes to
+    `cb`, or is lost if `cb` was already called.
+  - Any argument after the third is dropped.
 
 - **The class decorator does not fix method arity at the type level.** Decorated
   prototype methods keep the signatures you declared, while at runtime each is
-  replaced by a 3- or 4-parameter wrapper that reads `next` from the last
-  positional argument. So for `async getUser(req, res)`, calling
-  `controller.getUser(req, res, next)` is a compile error even though it is the
-  only call that works, and `controller.getUser(req, res)` compiles while being a
-  no-op that never runs the body. This cannot be fixed without breaking the
-  decorator itself: a class decorator must return a type assignable to the class
-  it decorates under both dialects, and a method type with more parameters is not
-  assignable to one with fewer. If you need call-site type safety, wrap the
+  replaced by a 3- or 4-parameter wrapper that reads `next` from its third
+  argument (the fourth for a method that declares four or more parameters). So for
+  `async getUser(req, res)`, calling `controller.getUser(req, res, next)` is a
+  compile error even though it is the only call that works, and
+  `controller.getUser(req, res)` compiles while being a no-op that never runs the
+  body (the first such call prints the warning above). This cannot be fixed without
+  breaking the decorator itself: a class decorator must return a type assignable to
+  the class it decorates under both dialects, and a method type with more parameters
+  is not assignable to one with fewer. If you need call-site type safety, wrap the
   handlers individually with `catchAsync(fn)` instead of decorating the class.
-  Handing decorated methods straight to Express is unaffected, since Express
-  always supplies `next`.
+  Handing decorated methods straight to Express as middleware or route handlers is
+  unaffected, since Express always supplies `next` there.
 
 - **Inheritance is isolated.** Decorating a subclass shadows inherited methods on
   the subclass's own prototype — it does **not** mutate the parent class. Sibling
@@ -374,7 +390,11 @@ on the decorated subclass without mutating parents).
   unwrapped methods. Decorating a subclass of a class that is itself decorated
   works the same way: the subclass's own methods are wrapped, and the methods it
   inherits from the decorated parent are copied onto its prototype by reference,
-  reusing the parent's wrappers rather than wrapping them twice.
+  reusing the parent's wrappers rather than wrapping them twice. As in ordinary
+  property lookup, the nearest definition of a name counts: if a nearer parent
+  defines it as a getter, or as a property that is not a function, a farther
+  parent's method of the same name is not used. A function that a getter returns is
+  not wrapped; wrap it with `catchAsync` inside the getter.
 
 - **Any thenable result is adopted into a native `Promise`.** When a handler
   returns a value with a `then` method, the wrapper adopts it with
