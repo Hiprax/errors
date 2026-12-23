@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Security
+
+- Cleared all 30 `npm audit` findings (3 critical, 1 high, 26 moderate), all in the development toolchain. The build output in `dist/` is byte-identical before and after this change (`package.json`, `package-lock.json`)
+
 ## [0.8.2] - 2026-12-23
 
 ### Fixed
