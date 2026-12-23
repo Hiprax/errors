@@ -62,6 +62,17 @@ describe("errorMiddleware", () => {
     expect((res as any).body.message).toContain("email");
   });
 
+  it("names every field of a compound duplicate key 11000, in order", () => {
+    const res = createRes();
+    const err = { code: 11000, keyValue: { tenant: "t1", email: "a@b.com" } };
+    errorMiddleware(err, req, res, next);
+    expect((res as any).code).toBe(400);
+    // The names only, never the values.
+    expect((res as any).body.message).toBe(
+      "Duplicate entry for field(s): tenant, email"
+    );
+  });
+
   it("maps duplicate key 11000 with empty keyValue to 400 with 'unknown'", () => {
     const res = createRes();
     const err = { code: 11000, keyValue: {} } as any;
@@ -263,8 +274,9 @@ describe("errorMiddleware", () => {
       statusText: "Internal Server Error",
     });
     expect((res as any).sentText).toBeUndefined();
-    // Nothing was left for Express's own HTML error page.
-    expect(nextSpy).not.toHaveBeenCalled();
+    // Nothing was left for Express's own HTML error page. Counted, because a
+    // failing call matcher would print the whole path.
+    expect(nextSpy.mock.calls.length).toBe(0);
   });
 
   it("does not throw when err.stack getter throws", () => {
@@ -793,6 +805,40 @@ describe("errorMiddleware", () => {
         "Duplicate entry for field(s): unknown"
       );
       expect((res as any).sentContentType).toBeUndefined();
+    });
+
+    it("keeps a duplicate key (11000) contained when the field name is too long to print", () => {
+      // The name is a valid string, but no string can hold the name and the
+      // sentence around it. One error serves both cases: it takes about 1 GB.
+      const err = {
+        code: 11000,
+        keyValue: { ["x".repeat(constants.MAX_STRING_LENGTH)]: 1 },
+      };
+      const nextSpy = jest.fn();
+
+      const res = createRes();
+      expect(() =>
+        errorMiddleware(err, req, res, nextSpy as unknown as NextFunction)
+      ).not.toThrow();
+      expect((res as any).code).toBe(400);
+      expect((res as any).body).toEqual({
+        success: false,
+        message: "Duplicate entry for field(s): unknown",
+        statusCode: 400,
+        statusText: "Bad Request",
+      });
+      expect((res as any).sentText).toBeUndefined();
+      // Nothing was left for Express's own HTML error page. This and the check
+      // of the forwarded error below never print the name when they fail.
+      expect(nextSpy.mock.calls.length).toBe(0);
+
+      const sentRes = Object.assign(createRes(), { headersSent: true });
+      expect(() =>
+        errorMiddleware(err, req, sentRes, nextSpy as unknown as NextFunction)
+      ).not.toThrow();
+      expect(nextSpy).toHaveBeenCalledTimes(1);
+      expect(nextSpy.mock.calls[0][0] === err).toBe(true);
+      expect((sentRes as any).body).toBeUndefined();
     });
 
     it("delegates the original error to next once when headers are sent and the code getter throws", () => {

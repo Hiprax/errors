@@ -169,6 +169,11 @@ describe.each(MAJORS)("errorMiddleware after a failed handler on %s", (_label, c
         "application/vnd.api+json",
         ['ext="https://example.com/a b"', "version=1"],
       ],
+      [
+        "application/problem+json ; ext = 1 ; version=2",
+        "application/problem+json",
+        ["ext=1", "version=2"],
+      ],
     ])("keeps the JSON type %s", async (preset, type, parameters) => {
       const app = buildApp(createApp, (_req, res) => {
         res.setHeader("Content-Type", preset);
@@ -189,6 +194,7 @@ describe.each(MAJORS)("errorMiddleware after a failed handler on %s", (_label, c
       "application/json, text/html",
       "application/json; charset=utf-8, text/html",
       "application/jsonx",
+      "application/x-ndjson",
       "text/json",
       "application/xhtml+xml",
       "text/html; note=application/json",

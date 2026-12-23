@@ -230,6 +230,13 @@ describe("handleCommonErrors", () => {
     expect(err.message).toBe("Unhandled server error");
   });
 
+  it("does not send the entries of a list as the message", () => {
+    // A list has a length like a string has, so checking only that lets it in.
+    const err = handleCommonErrors({ message: ["a", "b"], statusCode: 404 });
+    expect(err.statusCode).toBe(404);
+    expect(err.message).toBe("Unhandled server error");
+  });
+
   it("defaults to 'Unhandled server error' when message is an empty string", () => {
     const err = handleCommonErrors({ message: "" });
     expect(err.statusCode).toBe(500);
@@ -918,6 +925,10 @@ describe("handleCommonErrors", () => {
         () => ({ name: "AggregateError", errors: Object.assign([], { 1: "x" }) }), 500, "x"],
       ["AggregateError: an explicit undefined is one",
         () => ({ name: "AggregateError", errors: [undefined, "x"] }), 500, "undefined; x"],
+      ["AggregateError: an error with an empty message is left out, not printed as its name",
+        () => ({ name: "AggregateError", errors: [new Error(""), new Error("x")] }), 500, "x"],
+      ["AggregateError: an entry whose message is not text is printed itself",
+        () => ({ name: "AggregateError", errors: [{ message: 5, toString: () => "job" }] }), 500, "job"],
       ["ZodError: an array-like object is not a list",
         () => ({ name: "ZodError", issues: { 0: { message: "x" }, length: 1 } }), 400, "Validation error"],
       ["AggregateError: an array-like object is not a list",

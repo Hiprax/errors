@@ -6,6 +6,7 @@
 
 - `handleCommonErrors` no longer throws. **Response change:** an error with a throwing accessor or a revoked Proxy inside it now keeps the status and message that can be read, where `errorMiddleware` usually answered a generic 500. An error whose `name` cannot be read still gets the generic 500 (`src/handleCommonErrors.ts`, `src/errorMiddleware.ts`)
 - **Response change:** a `CastError` without a usable `path` now says "Invalid unknown" instead of "Invalid undefined", "Invalid null" or "Invalid" with nothing after it (`src/handleCommonErrors.ts`)
+- A duplicate-key error (`code: 11000`) whose field list only just fits in a JavaScript string, without room for the rest of the message, no longer makes `errorMiddleware` throw. It answers 400 with the field list `unknown`, and if the headers were already sent, the original error reaches `next` (`src/errorMiddleware.ts`)
 
 ### Security
 

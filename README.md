@@ -134,7 +134,7 @@ Express error middleware. Register it as the **last** middleware in your app.
 - If `err.stack` cannot be read, the `stack` field (outside production) says "Stack trace unavailable".
 - If the JSON payload fails to serialize (circular references, `BigInt`, functions, symbols, etc.), the middleware retries with a sanitizing replacer that strips/normalizes the offending values.
 - If JSON serialization fails even after sanitization, it falls back to a plain-text response (`text/plain`) using the resolved status text so the client always receives *some* response.
-- If reading `err.code` throws (a `code` getter that throws, or a revoked Proxy passed as the error), the error is treated as having no code. If listing the duplicate-key fields from `err.keyValue` throws for a `11000` error (a throwing getter, or a revoked Proxy as `keyValue`), the field list reads `unknown` and the response is still the 400 duplicate-key error. Either way the client gets the JSON payload instead of Express's HTML error page, and with `res.headersSent` the original error is still passed to `next`.
+- If reading `err.code` throws (a `code` getter that throws, or a revoked Proxy passed as the error), the error is treated as having no code. If the message for a `11000` error cannot be built from the fields in `err.keyValue` (a throwing `keyValue` getter, a revoked Proxy as `keyValue`, or names too long for the message to fit in a JavaScript string), the field list reads `unknown` and the response is still the 400 duplicate-key error. Either way the client gets the JSON payload instead of Express's HTML error page, and with `res.headersSent` the original error is still passed to `next`.
 
 ```ts
 app.use(errorMiddleware);

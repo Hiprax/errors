@@ -222,21 +222,18 @@ export function createErrorMiddleware(
         error = new ErrorHandler("Resource not found", 404, { cause: err });
         break;
       case 11000: {
-        // Same containment for the key listing: a throwing `keyValue` getter
-        // or a revoked Proxy as `keyValue` falls back to "unknown" and keeps
-        // the 400 duplicate-key response.
-        let duplicateField: string;
+        // Same containment for the whole message: a throwing `keyValue` getter,
+        // a revoked Proxy as `keyValue`, or names too long for the sentence to
+        // fit in a string fall back to "unknown" and keep the 400
+        // duplicate-key response.
+        let message: string;
         try {
-          duplicateField =
-            Object.keys(err.keyValue || {}).join(", ") || "unknown";
+          const fields = Object.keys(err.keyValue || {}).join(", ") || "unknown";
+          message = `Duplicate entry for field(s): ${fields}`;
         } catch {
-          duplicateField = "unknown";
+          message = "Duplicate entry for field(s): unknown";
         }
-        error = new ErrorHandler(
-          `Duplicate entry for field(s): ${duplicateField}`,
-          400,
-          { cause: err }
-        );
+        error = new ErrorHandler(message, 400, { cause: err });
         break;
       }
       case "EBADCSRFTOKEN":
