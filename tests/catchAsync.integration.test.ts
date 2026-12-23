@@ -424,10 +424,10 @@ describe.each(MAJORS)("catchAsync through real %s", (_label, createApp) => {
   });
 });
 
-// The only test in this file that returns a non-native thenable through
-// Express 5. depd warns once per call site per module registry, so a second
-// such route anywhere in this file could consume the warning first and make
-// this test pass vacuously.
+// depd warns once per call site per module registry, and the then-only thenable
+// case above runs on Express 5 too, so it could consume the warning first. The
+// proof here is therefore the value the router was handed, a native promise; an
+// empty list of deprecations alone would prove nothing.
 describe("catchAsync return value through real Express 5", () => {
   it("hands the router a native Promise for a non-native thenable, so no Promise-like deprecation is logged", async () => {
     /**

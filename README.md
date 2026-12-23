@@ -526,9 +526,9 @@ here, because the types of Express 4 and 5 reject such a callback in `router.par
   inherits from the decorated parent are copied onto its prototype by reference,
   reusing the parent's wrappers rather than wrapping them twice. As in ordinary
   property lookup, the nearest definition of a name counts: if a nearer parent
-  defines it as a getter, or as a property that is not a function, a farther
-  parent's method of the same name is not used. A function that a getter returns is
-  not wrapped; wrap it with `catchAsync` inside the getter.
+  defines it as a getter or setter, or as a property that is not a function, a
+  farther parent's method of the same name is not used. A function that a getter
+  returns is not wrapped; wrap it with `catchAsync` inside the getter.
 
 - **Any thenable result is adopted into a native `Promise`.** When a handler
   returns a value with a `then` method, the wrapper adopts it with
