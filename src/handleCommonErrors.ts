@@ -81,6 +81,39 @@ function joinTexts(
   return parts.filter(Boolean).join(separator) || undefined;
 }
 
+/** True for an array. A revoked Proxy, on which `Array.isArray` throws, is not one. */
+function isList(value: unknown): boolean {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The text of an error named "ValidationError", a name that several libraries
+ * and many applications use. The entries of `errors` come first: a list of
+ * strings (Yup) or error-like objects, or a map of error-like objects (Mongoose).
+ */
+function validationText(err: object): string | undefined {
+  const errors = read(err, "errors");
+  const listed = isList(errors);
+  const entries = valuesOf(errors).map((entry) =>
+    listed && typeof entry === "string" ? entry : entryMessage(entry)
+  );
+  const text = joinTexts(entries, ", ");
+  if (text) return text;
+
+  // `Joi.assert` replaces `message` with a dump of the whole validated object, so
+  // a Joi error answers with the texts in `details` and never with its message.
+  if (read(err, "isJoi") === true) {
+    return joinTexts(elementsOf(read(err, "details")).map(entryMessage), ", ");
+  }
+  // A map without texts gets the fixed answer: Mongoose's own message sums up the
+  // entries and names the model.
+  return isObject(errors) && !listed ? undefined : readText(err, "message");
+}
+
 /**
  * True for an error to answer as a failed axios call. The name is not enough:
  * axios copies the name of the error it wraps (`"Error"` for a DNS failure,
@@ -153,13 +186,12 @@ function mapByName(err: object, name: unknown): ErrorHandler {
         { cause: err }
       );
     }
-    case "ValidationError": {
-      const entries = valuesOf(read(err, "errors")).map(entryMessage);
-      return new ErrorHandler(joinTexts(entries, ", ") ?? "Validation error", 400, {
+    case "ValidationError":
+      return new ErrorHandler(validationText(err) ?? "Validation error", 400, {
         cause: err,
       });
-    }
-    case "ZodError": {
+    case "ZodError":
+    case "$ZodError": {
       const issues = elementsOf(read(err, "issues")).map(entryMessage);
       return new ErrorHandler(joinTexts(issues, ", ") ?? "Validation error", 400, {
         cause: err,

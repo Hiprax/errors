@@ -11,7 +11,7 @@ A small, typed error toolkit for Express.js apps. Zero runtime dependencies.
 
 - **Custom Error class** with `statusCode` and `statusText`
 - **Production-ready error middleware** for Express
-- **Common error mapper** for popular libraries (Mongoose, JWT, Axios, Zod, etc.)
+- **Common error mapper** for popular libraries (Mongoose, Zod, Joi, Yup, JWT, Axios, etc.)
 - **Async wrapper & class decorator** `catchAsync` for safe handlers and controllers
 - **HTTP error factories** for concise, consistent error creation
 - **TypeScript first** with ESM + CJS builds and `.d.ts` types
@@ -172,14 +172,14 @@ Maps common library/framework errors to `ErrorHandler` instances by `err.name`. 
 | `err.name`           | Status                  | Behavior                                                                                                           |
 |----------------------|-------------------------|--------------------------------------------------------------------------------------------------------------------|
 | `CastError`          | 400                     | Includes `err.path` in message (Mongoose), or "unknown" when the path is missing, empty or cannot be read          |
-| `ValidationError`    | 400                     | Joins all `err.errors[*].message` (Mongoose)                                                                       |
+| `ValidationError`    | 400                     | Joins the texts of the failed fields: `err.errors[*].message` (Mongoose), the strings in `err.errors` (Yup) or `err.details[*].message` (Joi). Other errors with this name can answer with their own `err.message`, see [Validation errors](#validation-errors) |
 | `JsonWebTokenError`  | 401                     | Fixed JWT invalid/expired message                                                                                  |
 | `TokenExpiredError`  | 401                     | Fixed JWT invalid/expired message                                                                                  |
 | `NotBeforeError`     | 401                     | JWT used before its `nbf` ("not before") timestamp; same message as the other JWT cases                            |
 | `AxiosError`, or any error with `isAxiosError: true` | upstream status, else 502 | When `err.response.status` is a known HTTP error code, that status passes through (e.g. upstream 404 → 404). Otherwise, for example after a network failure or a cancelled request, status 502 with message "Error communicating with an external service". A status you assigned yourself can win, see [Errors from axios](#errors-from-axios) |
 | `SyntaxError`        | 400                     | Malformed JSON or invalid syntax                                                                                   |
 | `AggregateError`     | 500                     | Joins `err.errors[*].message` with `; `; original `AggregateError` attached as `cause` for full chain traversal     |
-| `ZodError`           | 400                     | Joins `err.issues[*].message` (Zod)                                                                                |
+| `ZodError`, `$ZodError` | 400                     | Joins `err.issues[*].message` (Zod; Zod Mini and `zod/v4/core` use the second name)                                |
 | _(default)_          | `err.statusCode`, else `err.status`, else 500 | Passes through `err.message` if present (otherwise "Unhandled server error"). Only a numeric value counts, and a code outside the known 4xx/5xx table becomes 500 |
 
 > **It never throws**, so it is safe to call on its own. A value it cannot read counts as missing, as described under [`errorMiddleware`](#errormiddleware). A thrown value that is not an object, such as a string or `null`, becomes a 500 "Unexpected error occurred".
@@ -218,6 +218,24 @@ If you assign a status to an axios error that is not named `"AxiosError"`, it is
 ```ts
 throw new ErrorHandler("Billing is unavailable", 503, { cause: axiosError });
 ```
+
+#### Validation errors
+
+The texts of a Mongoose, Zod, Joi or Yup validation error go to the client with status 400, so [`exposeServerErrors: false`](#createerrormiddlewareoptions) never redacts them. They can quote the rejected value: Joi's text for a failed pattern does, for example. If you validate data that did not come from the client, catch the error and throw an `ErrorHandler` with your own message.
+
+An error named `"ValidationError"` that is not an `ErrorHandler` answers with the texts of the first of these that has any, joined with `, `:
+
+1. The entries of `err.errors`: their `message` (Mongoose), and in an array also plain strings (Yup).
+2. For a Joi error (`isJoi: true`), the `message` of each entry in `err.details`. Joi's own `err.message` is never used, because `Joi.assert` replaces it with a dump of the whole validated object. A text you pass to `Joi.assert` or `Joi.attempt` is therefore not sent either.
+3. For any other error, its own `err.message`, except when `err.errors` is an object other than an array, as in a Mongoose error.
+4. "Validation error".
+
+A `ZodError` or `$ZodError` answers with the messages of its issues or, without any, with "Validation error". Its own `message` is a JSON dump of the issues and is never used.
+
+- Outside production, the `stack` field still shows the original text, as it does for every error. After `Joi.assert`, that includes the validated object.
+- These rules do not reach a validation error inside another error. An `AggregateError`, or an entry of `err.errors`, sends the inner error's own `message`, even if that is one of the dumps described above.
+- An `err.code` mapping in `errorMiddleware` still wins.
+- A status you assign to one of these errors is not used. To choose the status, throw an `ErrorHandler` or a [subclass of it](#your-own-error-classes).
 
 ---
 

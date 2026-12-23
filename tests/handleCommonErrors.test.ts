@@ -904,6 +904,90 @@ describe("handleCommonErrors", () => {
     });
   });
 
+  describe.each(["ZodError", "$ZodError"])("an error named %s", (name) => {
+    /** Zod's own message is a JSON dump of the issues. */
+    const zodError = (issues: unknown) =>
+      Object.assign(new Error('[{ "code": "custom", "path": ["a"] }]'), { name, issues });
+
+    it.each<Row>([
+      ["joins the messages of its issues",
+        () => zodError([{ message: "Oops" }, { message: "Nope" }]), 400, "Oops, Nope"],
+      ["does not send its own message when issues are missing",
+        () => zodError(undefined), 400, "Validation error"],
+      ["does not send its own message when no issue has a text",
+        () => zodError([null, {}, { message: "" }]), 400, "Validation error"],
+      ["does not take a plain string for an issue", () => zodError(["x"]), 400, "Validation error"],
+    ])("%s", (_title, make, statusCode, message) => {
+      expectAnswer(make(), statusCode, message);
+    });
+  });
+
+  describe("an error named ValidationError", () => {
+    const validationError = (properties: object = {}) =>
+      Object.assign(new Error("own text"), { name: "ValidationError" }, properties);
+    const GENERIC = "Validation error";
+
+    it.each<Row>([
+      ["a list may mix plain strings and errors",
+        () => validationError({ errors: ["A", { message: "B" }, "", null, "C"] }), 400, "A, B, C"],
+      ["errors is missing", () => validationError(), 400, "own text"],
+      ["errors throws", () => hostile(validationError(), "errors"), 400, "own text"],
+      ["errors is a string", () => validationError({ errors: "abc" }), 400, "own text"],
+      ["errors is an empty list", () => validationError({ errors: [] }), 400, "own text"],
+      ["errors is a list without a text",
+        () => validationError({ errors: ["", null, {}, { message: "" }] }), 400, "own text"],
+      ["the own message is empty", () => validationError({ message: "" }), 400, GENERIC],
+      ["the own message is not a string", () => validationError({ message: { key: "k" } }), 400, GENERIC],
+      ["the own message throws", () => hostile(validationError(), "message"), 400, GENERIC],
+    ])("answers with the texts in its list, then with its own message (%s)",
+      (_title, make, statusCode, message) => {
+        expectAnswer(make(), statusCode, message);
+      });
+
+    // The shape of a Mongoose error. Its own message only sums up the entries
+    // and names the model.
+    it.each<Row>([
+      ["the entries have texts",
+        () => validationError({ errors: { a: { message: "A" }, b: { message: "B" } } }), 400, "A, B"],
+      ["one entry has a text", () => validationError({ errors: { a: { message: "" }, b: { message: "B" } } }), 400, "B"],
+      ["the map is empty", () => validationError({ errors: {} }), 400, GENERIC],
+      ["no entry has a text", () => validationError({ errors: { a: { message: "" }, b: null } }), 400, GENERIC],
+      ["an entry is a plain string",
+        () => validationError({ errors: { a: { message: "A" }, b: "b" } }), 400, "A"],
+      ["every entry is a plain string", () => validationError({ errors: { a: "a" } }), 400, GENERIC],
+      ["errors is a string object", () => validationError({ errors: new String("abc") }), 400, GENERIC],
+      ["errors is a revoked Proxy", () => validationError({ errors: revoked({}) }), 400, GENERIC],
+    ])("never sends its own message when errors is a map (%s)",
+      (_title, make, statusCode, message) => {
+        expectAnswer(make(), statusCode, message);
+      });
+
+    it.each<Row>([
+      ["details has texts",
+        () => validationError({ isJoi: true, details: [{ message: "A" }, null, { message: "B" }] }), 400, "A, B"],
+      ["details is missing", () => validationError({ isJoi: true }), 400, GENERIC],
+      ["details throws", () => hostile(validationError({ isJoi: true }), "details"), 400, GENERIC],
+      ["details is a revoked Proxy", () => validationError({ isJoi: true, details: revoked([]) }), 400, GENERIC],
+      ["details has no text", () => validationError({ isJoi: true, details: [{ message: "" }] }), 400, GENERIC],
+      ["details holds plain strings", () => validationError({ isJoi: true, details: ["A"] }), 400, GENERIC],
+      ["the application added errors without a text",
+        () => validationError({ isJoi: true, details: [{ message: "A" }], errors: {} }), 400, "A"],
+      ["the application added errors with a text",
+        () => validationError({ isJoi: true, details: [{ message: "A" }], errors: { a: { message: "added" } } }),
+        400, "added"],
+    ])("never sends its own message when it is Joi's (%s)", (_title, make, statusCode, message) => {
+      expectAnswer(make(), statusCode, message);
+    });
+
+    it.each([undefined, false, "true", 1])("does not look at details when isJoi is %j", (isJoi) => {
+      expectAnswer(validationError({ isJoi, details: [{ message: "A" }] }), 400, "own text");
+    });
+
+    it("counts an unreadable isJoi as missing", () => {
+      expectAnswer(hostile(validationError(), "isJoi"), 400, "own text");
+    });
+  });
+
   describe("errors built on ErrorHandler", () => {
     /** An application's own class, which may share its name with a library error. */
     class AppError extends ErrorHandler {
