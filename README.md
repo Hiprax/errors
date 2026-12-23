@@ -24,6 +24,14 @@ npm install @hiprax/errors
 
 Requires **Node >= 18.12** and **Express >= 4.x** (peer dependency).
 
+TypeScript projects also need `@types/express` in the same major version as Express, because Express 4 and 5 ship no types of their own and the declarations of this package import them. With Express 5:
+
+```bash
+npm install --save-dev @types/express@5
+```
+
+With Express 4, install `@types/express@4` instead.
+
 ## Quick Start
 
 ```ts
@@ -159,6 +167,20 @@ app.use(createErrorMiddleware({ exposeServerErrors: false }));
 
 > **Redaction follows the resolved status.** Only a response whose final status is 500 or above is redacted, after the status has been resolved from `err.statusCode` / `err.status` (see [`handleCommonErrors`](#handlecommonerrors)) and from the `err.code` mappings. An error that is not mapped by name or as an axios error, and that carries a known 4xx `status` (one in the built-in status table) and no numeric `statusCode`, therefore answers with its 4xx status and its own message, exactly like an error with the same numeric `statusCode`. For HTTP-client SDK errors such as Octokit's `RequestError` (whose `name` is `"HttpError"`), that message can include text from the upstream response body. In 0.7.1 and earlier such an error resolved to 500, so its message was redacted. A 5xx `status` is still redacted.
 
+#### Unmatched routes
+
+A request that no route matches is not an error for Express: it sends its own HTML 404 page, and no error middleware runs. To answer with JSON there too, pass a 404 on from a middleware after all your routes:
+
+```ts
+import { errorMiddleware, httpErrors } from "@hiprax/errors";
+
+app.use((_req, _res, next) => next(httpErrors.notFound("Route not found"))); // after all routes
+app.use(errorMiddleware); // last
+```
+
+- If you [log errors](#logging-errors), register this middleware before the logging one. Otherwise its 404s are not logged.
+- It also answers a request for a known path whose method has no route. For routes registered directly on the same app, that includes `OPTIONS`, which Express otherwise answers by itself with the allowed methods. If your clients need that answer, handle `OPTIONS` before this middleware. A mounted `express.Router()` still answers `OPTIONS` for its own paths.
+
 #### Logging errors
 
 `errorMiddleware` logs nothing, and once it answers, Express's own error logging no longer runs either. To keep a record of errors, register a logging middleware after all your routes and directly before `errorMiddleware`:
@@ -288,7 +310,7 @@ catchAsync<T extends new (...args: any[]) => any>(value: T, context: ClassDecora
 Dual-purpose utility:
 
 - **Function wrapper** — wraps a single handler so thrown/rejected errors are forwarded to `next()`. Prevents duplicate `next()` calls. Normalizes function arity to what Express needs and preserves the function's name.
-- **Class decorator** — wraps all prototype methods (including inherited) of an Express controller class.
+- **Class decorator** — wraps the prototype methods of an Express controller class, inherited ones included. Some functions of a class [are not wrapped](#what-the-class-decorator-does-not-wrap).
 
 The wrapper returns a handler that declares **all three** parameters even when the
 handler you pass in declares fewer, because the wrapper reads `next` from its third
@@ -352,8 +374,98 @@ your project uses:
   }
   ```
 
-Both forms wrap every method on the class prototype (and inherited ones, shadowed
-on the decorated subclass without mutating parents).
+Both forms wrap the same methods: the string-keyed ones on the class prototype, and
+inherited ones, which are shadowed on the decorated subclass without mutating parents.
+
+#### What the class decorator does not wrap
+
+- Fields that hold a function, such as `show = async (req, res) => { ... }`. They belong
+  to each instance, not to the prototype.
+- Static methods.
+- Methods whose key is a symbol.
+- `#private` methods.
+- Getters and setters, and a function that a getter returns.
+
+An error in one of these goes to its caller, not to `next`. Before you register such a
+function as a route handler, wrap it with `catchAsync(fn)`, and bind it if it uses `this`.
+Express 5 forwards the rejection of an unwrapped async handler by itself, but Express 4
+does not: the request gets no answer, and by default the unhandled rejection ends the Node
+process.
+
+#### Controllers with helper methods
+
+A wrapped method runs only when it is called with `next`, so a helper that you call
+yourself must not be wrapped. Make it `#private`, as here, or move it out of the class.
+TypeScript's `private` keyword does not help: it is gone at runtime, and the method is
+wrapped.
+
+```ts
+import type { Request, Response } from "express";
+import { catchAsync, httpErrors } from "@hiprax/errors";
+
+@catchAsync
+class UserController {
+  async show(req: Request<{ id: string }>, res: Response) {
+    res.json(await this.#findUser(req.params.id));
+  }
+
+  // The decorator does not wrap a field, so wrap it here
+  remove = catchAsync(async (req: Request<{ id: string }>, res: Response) => {
+    await users.remove(await this.#findUser(req.params.id));
+    res.sendStatus(204);
+  });
+
+  // Not wrapped: its error goes to the method that called it
+  async #findUser(id: string) {
+    const user = await users.find(id);
+    if (!user) throw httpErrors.notFound("User not found");
+    return user;
+  }
+}
+
+const controller = new UserController();
+router.get("/users/:id", controller.show.bind(controller)); // `this.#findUser` needs the instance
+router.delete("/users/:id", controller.remove); // an arrow function keeps `this`
+```
+
+Methods inherited from a library class are wrapped too. Do not decorate a class that
+extends `EventEmitter`, for example: its `on(name, listener)` would do nothing. Keep the
+emitter in a field instead.
+
+#### `router.param` callbacks
+
+`catchAsync` also wraps a callback for `router.param` or `app.param`. As always in
+Express, the callback runs only for paths registered on that router or app:
+
+```ts
+import { catchAsync, httpErrors } from "@hiprax/errors";
+
+router.param(
+  "id",
+  catchAsync(async (req, res, next) => {
+    const user = await users.find(String(req.params.id));
+    if (!user) throw httpErrors.notFound("User not found");
+    res.locals.user = user;
+    next();
+  })
+);
+
+router.get("/users/:id", (_req, res) => {
+  res.json(res.locals.user);
+});
+```
+
+Declare at most three parameters, and read the value from `req.params`, because the
+wrapper does not pass it on. A callback with four parameters cannot work: the wrapper then
+reads `next` from the fourth argument, where Express passes the value. The callback never
+runs, and the request gets no answer. TypeScript in strict mode reports such a callback
+when you pass it to `catchAsync`, unless its parameters are `any`. It does not report a
+four-parameter method of a decorated controller. There, and in JavaScript, the only sign
+is the `HIPRAX_ERRORS_NO_NEXT` warning described below.
+
+The `String()` is for TypeScript: with current Express 5 types, `req.params.id` is
+`string | string[]` in this callback. Do not annotate `req` as `Request<{ id: string }>`
+here, because the types of Express 4 and 5 reject such a callback in `router.param`.
 
 #### Caveats
 
@@ -380,8 +492,9 @@ on the decorated subclass without mutating parents).
   `next` or call the original undecorated function.
 
   This also applies to helper methods of a decorated controller that you call
-  yourself, except those the decorator does not wrap, such as `#private` and static
-  methods. For a method that declares up to three parameters:
+  yourself, except those [the decorator does not
+  wrap](#what-the-class-decorator-does-not-wrap). For a method that declares up to
+  three parameters:
 
   - `this.save(id, cb)` does nothing. There is no third argument, so neither `save`
     nor `cb` runs.
@@ -430,16 +543,19 @@ on the decorated subclass without mutating parents).
   the subclass.
 
 - **Non-`Error` throws are wrapped.** A thrown or rejected value that is not an
-  `Error` reaches `next` as an `Error` whose message is
+  error reaches `next` as an `Error` whose message is
   `Non-Error thrown/rejected: <value>` (async rejection) or
   `Non-Error thrown synchronously: <value>` (synchronous throw), where `<value>`
   is `String(value)`. When that conversion itself throws, because `String()`
   fails (a null-prototype object such as `Object.create(null)`, an object whose
-  `toString` throws) or `instanceof Error` fails (a revoked Proxy, a Proxy whose
-  `getPrototypeOf` trap throws), `<value>` is `[unprintable <typeof>]` instead,
-  for example `Non-Error thrown/rejected: [unprintable object]`, so the error
-  still reaches `next` rather than escaping the wrapper. `Error` instances are
-  forwarded as themselves.
+  `toString` throws) or the check for an error fails (for example on a revoked
+  Proxy), `<value>` is `[unprintable <typeof>]` instead, for example
+  `Non-Error thrown/rejected: [unprintable object]`, so the error still reaches
+  `next` rather than escaping the wrapper. Errors are forwarded as themselves:
+  `Error` instances, and values that `Object.prototype.toString` calls
+  `[object Error]` or `[object DOMException]`. That check of the string tag is for
+  errors of another realm, for example those that Node itself raises in a Jest
+  test, which are not instances of the `Error` your test sees.
 
 - **Express's arity contract.** Express identifies error-handling middleware by
   function arity: `length === 4` means error handler, `length === 3` means
@@ -538,9 +654,9 @@ const teapot: ErrorFactory = (message = "I'm a teapot", options) =>
   new ErrorHandler(message, 418, options);
 
 // Type a fetch wrapper response
-async function call(url: string): Promise<unknown | ErrorPayload> {
+async function call<T>(url: string): Promise<T | ErrorPayload> {
   const r = await fetch(url);
-  return r.json();
+  return (await r.json()) as T | ErrorPayload;
 }
 ```
 
@@ -576,6 +692,8 @@ promise; a harness test checks that the two really are different majors.
 error response does not inherit the headers of the body the handler meant to send,
 that an application's own error class keeps its status and message, and that the
 logging middleware shown above receives the original error.
+`tests/readmeRecipes.integration.test.ts` runs the recipes above for unmatched routes,
+controllers with helper methods and `router.param` callbacks on both majors.
 `tests/realLibraries.test.ts` maps errors that the real libraries raise; the axios
 ones come from calls that never leave the loopback interface.
 

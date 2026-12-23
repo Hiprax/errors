@@ -173,25 +173,35 @@ function isFunction(fn: unknown): fn is Function {
 }
 
 /**
- * Returns the thrown or rejected value itself when it is an `Error`, and
+ * Returns the thrown or rejected value itself when it is an error, and
  * otherwise a new `Error` whose message is `prefix`, then `": "`, then
  * `String(value)`.
  *
+ * `instanceof` alone misses an error of another realm: code in a `vm` context,
+ * such as a Jest test, has its own `Error`, and the errors that Node core
+ * raises there are not instances of it. The string tag names those, abort and
+ * timeout reasons (`DOMException`) included.
+ *
  * Never throws. `String(value)` throws for a value that has no string form (a
- * null-prototype object, an object whose `toString` throws), and `instanceof`
+ * null-prototype object, an object whose `toString` throws), `instanceof`
  * throws for a Proxy whose `getPrototypeOf` trap throws or that has been
- * revoked. Such a throw inside the wrapper's rejection handler would reject
- * the promise it returns instead of reaching `next`, which Express 4 leaves as
- * an unhandled rejection and a hung request, so the message falls back to the
- * value's `typeof`, which cannot throw.
+ * revoked, and reading the tag throws when its getter does. Such a throw
+ * inside the wrapper's rejection handler would reject the promise it returns
+ * instead of reaching `next`, which Express 4 leaves as an unhandled rejection
+ * and a hung request, so the message falls back to the value's `typeof`, which
+ * cannot throw.
  *
  * @param value The thrown or rejected value.
  * @param prefix Describes how the value left the handler.
- * @returns An `Error` to hand to `next`.
+ * @returns The error to hand to `next`.
  */
 function toError(value: unknown, prefix: string): Error {
   try {
     if (value instanceof Error) return value;
+    const tag = Object.prototype.toString.call(value);
+    if (tag === "[object Error]" || tag === "[object DOMException]") {
+      return value as Error;
+    }
     return new Error(`${prefix}: ${String(value)}`);
   } catch {
     return new Error(`${prefix}: [unprintable ${typeof value}]`);
@@ -371,8 +381,27 @@ function wrapHandler<Fn extends InternalHandler>(fn: Fn): Fn {
 }
 
 /**
- * Wraps all own methods on the prototype of a controller class with the
- * async handler wrapper. This is intended for use as a class decorator.
+ * Checks if a prototype is the `Object.prototype` of any realm.
+ *
+ * Code in a `vm` context, such as a Jest test, has an `Object` of its own, while
+ * the Node core class it extends inherits from Node's `Object.prototype`, so a
+ * comparison with `Object.prototype` is not enough. A missing parent alone does
+ * not decide either: `class Root extends null` has none, and its methods are
+ * controller methods like any other.
+ *
+ * @param proto The prototype to check.
+ * @returns True if it has no parent and its own `isPrototypeOf`, as every
+ * `Object.prototype` does.
+ */
+function isObjectPrototype(proto: object): boolean {
+  return (
+    Object.getPrototypeOf(proto) === null && Object.hasOwn(proto, "isPrototypeOf")
+  );
+}
+
+/**
+ * Wraps the string-keyed methods of a controller class, own and inherited, with
+ * the async handler wrapper. This is intended for use as a class decorator.
  *
  * Inheritance behavior:
  *  - Methods defined directly on the decorated class' prototype are wrapped
@@ -442,7 +471,7 @@ function wrapControllerClass<T extends new (...args: any[]) => any>(
 
   while (
     parentPrototype &&
-    parentPrototype !== Object.prototype &&
+    !isObjectPrototype(parentPrototype) &&
     !visitedParents.has(parentPrototype)
   ) {
     visitedParents.add(parentPrototype);

@@ -1,3 +1,7 @@
+import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { Request, Response, NextFunction } from "express";
 import { catchAsync } from "../src";
 
@@ -527,6 +531,90 @@ describe("catchAsync", () => {
         expect(everything).not.toContain("secret");
       });
     });
+
+    it("turns the on() that a decorated class inherits from EventEmitter into a no-op with one warning", () => {
+      // Restored below: Jest itself uses EventEmitter, so a decorator that wrongly
+      // changed it would break the run after this test, and Jest could then exit
+      // with 0 in spite of the failures.
+      const pristine = Object.getOwnPropertyDescriptors(EventEmitter.prototype);
+      try {
+        withEmitWarningSpy((emitWarning) => {
+          const heard = jest.fn();
+          @catchAsync
+          class Feed extends EventEmitter {}
+          const feed = new Feed();
+
+          // An untouched on() returns the emitter.
+          expect(feed.on("item", heard)).toBeUndefined();
+          expect(feed.on("item", heard)).toBeUndefined();
+
+          expect(emitWarning).toHaveBeenCalledTimes(1);
+          expect(emitWarning).toHaveBeenCalledWith(
+            expect.stringMatching(/ was not run.*\bargument 3\b/),
+            NO_NEXT
+          );
+          // Asked through the base class, because the listenerCount() and emit()
+          // of a decorated instance are wrapped as well.
+          expect(EventEmitter.prototype.listenerCount.call(feed, "item")).toBe(0);
+          expect(EventEmitter.prototype.emit.call(feed, "item")).toBe(false);
+          expect(heard).not.toHaveBeenCalled();
+
+          // EventEmitter itself keeps working.
+          const plain = new EventEmitter();
+          expect(plain.on("item", heard)).toBe(plain);
+          expect(plain.emit("item")).toBe(true);
+          expect(heard).toHaveBeenCalledTimes(1);
+        });
+      } finally {
+        Object.defineProperties(EventEmitter.prototype, pristine);
+      }
+    });
+  });
+
+  describe("What the class decorator wraps and what it leaves alone", () => {
+    const boom = new Error("boom");
+    const bySymbol = Symbol("bySymbol");
+
+    @catchAsync
+    class Controller {
+      static async onClass(_req: Request, _res: Response, _next: NextFunction) {
+        throw boom;
+      }
+
+      inField = async (_req: Request, _res: Response, _next: NextFunction) => {
+        throw boom;
+      };
+
+      async [bySymbol](_req: Request, _res: Response, _next: NextFunction) {
+        throw boom;
+      }
+
+      async method(_req: Request, _res: Response, _next: NextFunction) {
+        throw boom;
+      }
+    }
+    const controller = new Controller();
+
+    it.each([
+      ["an arrow-function field", controller.inField],
+      ["a static method", Controller.onClass],
+      ["a symbol-keyed method", controller[bySymbol]],
+    ])("rejects to the caller of %s and never calls next", async (_name, fn) => {
+      await expect(
+        fn(mockReq as Request, mockRes as Response, mockNext)
+      ).rejects.toBe(boom);
+
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it("hands the error of an ordinary method of the same class to next", async () => {
+      await expect(
+        controller.method(mockReq as Request, mockRes as Response, mockNext)
+      ).resolves.toBeUndefined();
+
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      expect(mockNext.mock.calls[0][0]).toBe(boom);
+    });
   });
 
   describe("Error handling", () => {
@@ -953,6 +1041,65 @@ describe("catchAsync", () => {
       expect(childOwn).toBeDefined();
       expect(parentOwn).toBeDefined();
       expect(childOwn!.value).not.toBe(parentOwn!.value);
+    });
+  });
+
+  describe("Where the search for inherited methods ends", () => {
+    it("wraps the methods of a base class from another realm, but not those of its Object.prototype", () => {
+      withEmitWarningSpy((emitWarning) => {
+        // Every vm context has its own Object. Tests that run in Jest meet this
+        // when a decorated class extends a Node core class.
+        const Base = runInNewContext(
+          "(class { inherited(error) { throw error; } })"
+        ) as new () => {
+          inherited(error: unknown, res: unknown, next: unknown): void;
+        };
+        expect(Object.getPrototypeOf(Base.prototype)).not.toBe(Object.prototype);
+        @catchAsync
+        class Child extends Base {}
+        const child = new Child();
+
+        expect(Object.getOwnPropertyNames(Child.prototype).sort()).toEqual([
+          "constructor",
+          "inherited",
+        ]);
+        expect(String(child)).toBe("[object Object]");
+        const boom = new Error("boom");
+        child.inherited(boom, mockRes, mockNext);
+        expect(mockNext.mock.calls).toEqual([[boom]]);
+        expect(mockNext.mock.calls[0][0]).toBe(boom);
+        expect(emitWarning).not.toHaveBeenCalled();
+      });
+    });
+
+    // What marks an Object.prototype, one half at a time.
+    class WithoutParent extends null {
+      inherited(error: unknown, _res: unknown, _next: unknown) {
+        throw error;
+      }
+    }
+    class WithIsPrototypeOf {
+      isPrototypeOf() {
+        return false;
+      }
+      inherited(error: unknown, _res: unknown, _next: unknown) {
+        throw error;
+      }
+    }
+
+    it.each<[string, new () => WithoutParent]>([
+      ["that extends null", WithoutParent],
+      ["that defines isPrototypeOf", WithIsPrototypeOf],
+    ])("wraps the methods of a base class %s", (_name, Base) => {
+      const boom = new Error("boom");
+      @catchAsync
+      class Child extends Base {}
+
+      // Through the prototype, because a class below null cannot be constructed.
+      Child.prototype.inherited(boom, mockRes, mockNext);
+
+      expect(mockNext.mock.calls).toEqual([[boom]]);
+      expect(mockNext.mock.calls[0][0]).toBe(boom);
     });
   });
 
@@ -1951,15 +2098,91 @@ describe("catchAsync", () => {
     });
   });
 
+  describe("What counts as an Error", () => {
+    // Every vm context has its own Error, and Jest runs tests in such a
+    // context, so `instanceof Error` misses the errors that Node core raises.
+    const coreError = (): unknown => {
+      try {
+        return readFileSync(join(__dirname, "no-such-file"));
+      } catch (error) {
+        return error;
+      }
+    };
+    class TaggedError extends Error {
+      get [Symbol.toStringTag]() {
+        return "TaggedError";
+      }
+    }
+
+    /** Throws `value` once and rejects with it once; returns what reached next. */
+    async function forward(value: unknown): Promise<unknown[]> {
+      const throwing = catchAsync(() => {
+        throw value;
+      });
+      throwing(mockReq as Request, mockRes as Response, mockNext);
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      const rejecting = catchAsync(async () => {
+        throw value;
+      });
+      await rejecting(mockReq as Request, mockRes as Response, mockNext);
+      expect(mockNext).toHaveBeenCalledTimes(2);
+      return mockNext.mock.calls.map(([forwarded]) => forwarded);
+    }
+
+    it.each<[string, () => unknown]>([
+      ["an error of another vm context", () => runInNewContext('new TypeError("boom")')],
+      ["an error that Node core raised", coreError],
+      ["an abort reason (a DOMException)", () => AbortSignal.abort().reason],
+      ["an error without a prototype", () => Object.setPrototypeOf(new Error("boom"), null)],
+      ["an object that declares itself an Error", () => ({ [Symbol.toStringTag]: "Error" })],
+    ])("forwards %s as itself, although instanceof misses it", async (_name, create) => {
+      const value = create();
+      expect(value instanceof Error).toBe(false);
+
+      const [thrown, rejected] = await forward(value);
+
+      expect(thrown).toBe(value);
+      expect(rejected).toBe(value);
+    });
+
+    it.each<[string, () => unknown]>([
+      ["an object that inherits from Error.prototype", () => Object.create(Error.prototype)],
+      ["an error with a string tag of its own", () => new TaggedError("boom")],
+    ])("forwards %s as itself, although its string tag is not Error", async (_name, create) => {
+      const value = create();
+      expect(Object.prototype.toString.call(value)).not.toBe("[object Error]");
+
+      const [thrown, rejected] = await forward(value);
+
+      expect(thrown).toBe(value);
+      expect(rejected).toBe(value);
+    });
+
+    it("wraps plain data that only looks like an error", async () => {
+      const data = { name: "Error", message: "boom", stack: "Error: boom", statusCode: 404 };
+
+      const [thrown, rejected] = await forward(data);
+
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message).toBe(
+        "Non-Error thrown synchronously: [object Object]"
+      );
+      expect(thrown).not.toHaveProperty("statusCode");
+      expect(rejected).toBeInstanceOf(Error);
+      expect((rejected as Error).message).toBe("Non-Error thrown/rejected: [object Object]");
+      expect(rejected).not.toHaveProperty("statusCode");
+    });
+  });
+
   describe("Non-Error values whose conversion to an Error throws", () => {
     // The wrapper turns a non-Error throw or rejection into an Error whose
     // message embeds `String(value)`. That conversion throws for a
     // null-prototype object and for an object whose `toString` throws, and
-    // the `instanceof Error` check itself throws for a Proxy whose
-    // `getPrototypeOf` trap throws or that has been revoked. None of that may
-    // escape: on the async path an escape rejects the wrapper's promise
-    // instead of reaching `next`, which Express 4 leaves as an unhandled
-    // rejection and a hung request.
+    // the check for an error itself throws for a Proxy whose `getPrototypeOf`
+    // trap throws or that has been revoked, and for a value whose string tag
+    // has a throwing getter. None of that may escape: on the async path an
+    // escape rejects the wrapper's promise instead of reaching `next`, which
+    // Express 4 leaves as an unhandled rejection and a hung request.
     const UNPRINTABLE = "[unprintable object]";
 
     function nullPrototypeObject(): object {
@@ -2077,6 +2300,29 @@ describe("catchAsync", () => {
       expect((forwarded as Error).message).toBe(
         `Non-Error thrown synchronously: ${UNPRINTABLE}`
       );
+    });
+
+    it("forwards an async rejection whose string tag throws to next, never the tag's error", async () => {
+      const tagError = new Error("toStringTag boom");
+      const reason = {
+        get [Symbol.toStringTag](): string {
+          throw tagError;
+        },
+        toString: () => "readable",
+      };
+      expect(() => Object.prototype.toString.call(reason)).toThrow(tagError);
+      const handler = catchAsync(async () => {
+        throw reason;
+      });
+
+      const result: unknown = handler(mockReq as Request, mockRes as Response, mockNext);
+
+      await expect(result).resolves.toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+      const forwarded = mockNext.mock.calls[0][0];
+      expect(forwarded).not.toBe(tagError);
+      expect(forwarded).toBeInstanceOf(Error);
+      expect((forwarded as Error).message).toBe(`Non-Error thrown/rejected: ${UNPRINTABLE}`);
     });
 
     it("keeps the exact messages for non-Error values whose conversion succeeds", async () => {

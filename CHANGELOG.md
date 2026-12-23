@@ -5,6 +5,7 @@
 ### Added
 
 - Node 26 is now part of the CI matrix (`.github/workflows/ci.yml`)
+- README guides for unmatched routes, `router.param`, controller helpers and what the class decorator does not wrap, and a note that TypeScript projects need `@types/express` (`README.md`)
 
 ### Changed
 
@@ -24,6 +25,8 @@
 - A duplicate-key error (`code: 11000`) whose field list only just fits in a JavaScript string, without room for the rest of the message, no longer makes `errorMiddleware` throw. It answers 400 with the field list `unknown`, and if the headers were already sent, the original error reaches `next` (`src/errorMiddleware.ts`)
 - **Response change:** an error from Zod Mini or `zod/v4/core` (named `$ZodError`) answers 400 with the messages of its issues, like a `ZodError`. Before, it answered 500 with a raw JSON dump of the issues, unless `exposeServerErrors: false` redacted it or the application had assigned a status, which is no longer used (`src/handleCommonErrors.ts`)
 - `@catchAsync` no longer overrides a getter, or a property that is not a function, of a nearer parent class with a farther parent's method of the same name. If such a getter returns a function, that function now runs instead of the farther method. It is not wrapped, so on Express 4 its rejected promise does not reach `next` (an unhandled rejection); wrap it with `catchAsync` inside the getter (`src/catchAsync.ts`)
+- `@catchAsync` no longer wraps `hasOwnProperty`, `toString` and the other methods of `Object.prototype` on a class that extends a base class from another JavaScript realm. This happened to a decorated subclass of a Node core class in Jest tests, for example, because Jest runs them in a `vm` context (`src/catchAsync.ts`)
+- **Response change:** `catchAsync` now passes an error or `DOMException` from another JavaScript realm to `next` as itself, instead of replacing it with a "Non-Error ..." error that lost its `code` and status. This affects an application that runs in a `vm` context, for example in Jest tests, where the errors that Node itself raises come from another realm: a missing file (`ENOENT`) now answers 404 and a refused connection (`ECONNREFUSED`) 502 there, as in a normal process, instead of 500. In such a test, `next` therefore receives an error for which `instanceof Error` is false. It also affects an application that runs code with `node:vm`: an error from that code now answers with its own mapping, status and message instead of 500 with a "Non-Error ..." message. An error of another realm is still replaced if `Object.prototype.toString` calls it neither "[object Error]" nor "[object DOMException]", for example because its class sets another `Symbol.toStringTag`. In any process, an error whose prototype was removed, and an object whose `Symbol.toStringTag` is "Error" or "DOMException", are now passed on as themselves too, and a value that is not an `Error` instance and whose `Symbol.toStringTag` getter throws is described as unprintable even if `String()` can convert it (`src/catchAsync.ts`)
 - The documentation no longer says that `errorMiddleware` passes the original error to loggers; it logs nothing. The README now shows a logging middleware to register after the routes and directly before `errorMiddleware` (`README.md`, `src/errorMiddleware.ts`)
 
 ### Security

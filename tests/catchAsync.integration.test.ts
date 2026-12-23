@@ -6,6 +6,7 @@ import express5, {
 import express4 from "express4";
 import request from "supertest";
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { catchAsync, errorMiddleware, httpErrors } from "../src";
 
@@ -251,6 +252,25 @@ describe.each(MAJORS)("catchAsync through real %s", (_label, createApp) => {
       "Non-Error thrown/rejected: [unprintable object]"
     );
     expect(errorsSeen[0]).not.toBe(reason);
+    expect(leaked).toEqual([]);
+  });
+
+  it("answers a file system error of Node core with its own mapping", async () => {
+    const { app, errorsSeen, leaked } = buildApp(
+      createApp,
+      "/file",
+      catchAsync(async () => {
+        await readFile(join(__dirname, "no-such-file"));
+      })
+    );
+
+    const response = await get(app, "/file");
+
+    expectErrorResponse(response, 404, "Not Found", "Resource not found");
+    expect(errorsSeen).toHaveLength(1);
+    expect(errorsSeen[0]).toMatchObject({ code: "ENOENT", syscall: "open" });
+    // Jest runs this file in a vm context, whose Error is not the one of Node core.
+    expect(errorsSeen[0] instanceof Error).toBe(false);
     expect(leaked).toEqual([]);
   });
 
